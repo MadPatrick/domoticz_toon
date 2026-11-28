@@ -1,8 +1,8 @@
 """
-<plugin key="RootedToonPlug" name="Toon Rooted" author="MadPatrick" version="2.10.2" externallink="https://github.com/MadPatrick/domoticz_toon">
+<plugin key="RootedToonPlug" name="Toon Rooted" author="MadPatrick" version="2.11.0" externallink="https://github.com/MadPatrick/domoticz_toon">
       <description>
           <h2>Toon Rooted</h2>
-          <p><strong>Version:</strong> 2.10.2</p>
+          <p><strong>Version:</strong> 2.11.0</p>
           <p>Connects Domoticz to a rooted Toon thermostat through its local API.</p>
           <h3>Features</h3>
           <ul>
@@ -87,7 +87,11 @@ from time import time
 # --- Constants ---
 programStates = ['10','20','30','40']  # index 3 = vacation mode = "Vakantie"
 burnerInfos = ['10','20','30']
-strPrograms = ['Weg', 'Slapen', 'Thuis', 'Comfort','Manual']
+# Scene selector level <-> Toon temperature state (activeState / temperatureState)
+SCENE_TO_STATE = {10: 3, 20: 2, 30: 1, 40: 0}
+STATE_TO_SCENE = {state: level for level, state in SCENE_TO_STATE.items()}
+SCENE_MANUAL = 50
+SCENE_LABELS = {"10": "Weg", "20": "Slapen", "30": "Thuis", "40": "Comfort", "50": "Manual"}
 OPTIONAL_ERROR_LOG_INTERVAL = 1800  # Log optional errors at most once every 30 minutes
 STALE_RESULT_GRACE = 5.0  # Seconds after a Domoticz command during which fetch results are not trusted
 MIN_SETPOINT = 5.0  # Sane lower bound (°C) for a manually entered thermostat setpoint
@@ -103,6 +107,10 @@ RRD_BOILER_LOGGERS = {
     'boilerFlowTemp': 'thermstat_boilerTemp',
     'boilerReturnTemp': 'thermstat_boilerRetTemp',
 }
+# Domoticz heartbeat. Kept short (Domoticz advises 30 s at most) so fetch
+# results are processed within seconds; RefreshInterval sets how often the
+# Toon is actually polled.
+HEARTBEAT_SECS = 10
 RRD_WINDOW = 900  # Seconds of hcb_rrd history requested per fetch (small response, latest value used)
 
 # Device unit numbers
@@ -123,6 +131,13 @@ summerMode = 14
 boilerFlowTemp = 15    # Created on the first value from hcb_rrd thermstat_boilerTemp
 boilerReturnTemp = 16  # Created on the first value from hcb_rrd thermstat_boilerRetTemp
 
+# sValue a new device starts with (in the format its device type expects)
+INITIAL_SVALUES = {
+    electricity: "0;0",
+    p1electricity: "0;0;0;0;0;0",
+    programInfo: "",
+}
+
 # --- BasePlugin class ---
 class BasePlugin:
     def __init__(self):
@@ -135,13 +150,14 @@ class BasePlugin:
         self.ia_erlt = ''
         self._p1DetectFailedLogged = False
         self._zwaveIncompleteLogged = False
-        self.sceneCounter = 0
+        self._lastFetchStart = 0.0
+        self._lastSceneTime = 0.0
         self.errorCooldown = 0
         self.lastErrorTime = None
         self.optionalErrorLastLog = {}
         self.imageID = 0
         self.imageInvID = 0
-        self.heartbeat_interval = 60
+        self.fetch_interval = 60
         self.scene_interval = 3600
         # Expected daily reboot window
         self.expectedDowntimeStart = "03:00"
@@ -173,29 +189,21 @@ class BasePlugin:
         self._fetch_lock = threading.Lock()
         self._fetch_in_progress = False
         self._result_queue = queue.Queue()
+        self._worker = None
+        # Set by onStop: a running worker skips its remaining requests.
+        self._stop_event = threading.Event()
         # Set by updateSceneFromSetpoint()/summer-mode-off instead of blocking
         # immediately; consumed by the next heartbeat fetch cycle.
         self._pending_scheme_state = None
         self._scenes_refresh_pending = False
 
-    def _read_migrated_parameter(self, field, legacy_field, default=""):
-        """Read a named setting, falling back to its former ModeX field.
-
-        Empty defaults on the new settings make existing Domoticz hardware
-        configurations continue to work until they are saved with the new
-        field names.
-        """
+    @staticmethod
+    def _param(field, default=""):
+        """A hardware setting, or *default* when it is empty."""
         raw = Parameters.get(field, "")
         if raw is None or str(raw).strip() == "":
-            raw = Parameters.get(legacy_field, "")
-        if raw is None or str(raw).strip() == "":
             return default
-        return raw
-
-    def _read_migrated_boolean_parameter(self, field, legacy_field, default=False, extra_truthy=()):
-        raw = self._read_migrated_parameter(field, legacy_field, "true" if default else "false")
-        truthy = {"true", "1", "yes", "on"} | {v.lower() for v in extra_truthy}
-        return str(raw).strip().lower() in truthy
+        return str(raw).strip()
 
     def _ensureConfigFile(self):
         """config.txt is the user's own file and not part of the repository,
@@ -232,12 +240,12 @@ class BasePlugin:
                         key = key.strip()
                         value = value.strip()
                         if key == "DowntimeStart":
-                            if len(value) == 5 and value[2] == ":" and value[:2].isdigit() and value[3:].isdigit():
+                            if isValidHHMM(value):
                                 self.expectedDowntimeStart = value
                             else:
                                 Domoticz.Log(f"Invalid format for DowntimeStart: '{value}', default values used.")
                         elif key == "DowntimeEnd":
-                            if len(value) == 5 and value[2] == ":" and value[:2].isdigit() and value[3:].isdigit():
+                            if isValidHHMM(value):
                                 self.expectedDowntimeEnd = value
                             else:
                                 Domoticz.Log(f"Invalid format for DowntimeEnd: '{value}', default values used.")
@@ -248,7 +256,7 @@ class BasePlugin:
             Domoticz.Log(f"Expected downtime window: {self.expectedDowntimeStart} - {self.expectedDowntimeEnd}")
             Domoticz.Log(f"Summer mode: {'enabled' if self.useSummerMode else 'disabled'}")
             if not self.useBoilerValuesFile:
-                Domoticz.Log("boilervalues.txt disabled in config.txt, boiler data taken from getThermostatInfo only.")
+                Domoticz.Log("boilervalues.txt disabled in config.txt, boiler data taken from getThermostatInfo and hcb_rrd.")
         except Exception as e:
             Domoticz.Log(f"Error reading config.txt: {e}")
 
@@ -270,20 +278,12 @@ class BasePlugin:
             Domoticz.Device(**params).Create()
 
             if unit in Devices:
-                initialValue = "0"
-                if unit == p1electricity:
-                    initialValue = "0;0;0;0;0;0"
-                Devices[unit].Update(nValue=0, sValue=initialValue)
-                Domoticz.Log(f"Device '{name}' (Unit {unit}) initialized to 0")
-
-    def _apply_device_icon(self, unit, imageID):
-        if imageID and unit in Devices and Devices[unit].Image != imageID:
-            device = Devices[unit]
-            device.Update(nValue=device.nValue, sValue=device.sValue, Image=imageID)
+                Devices[unit].Update(nValue=0, sValue=INITIAL_SVALUES.get(unit, "0"))
+                Domoticz.Log(f"Device '{name}' (Unit {unit}) created")
 
     # --- P1 / Zwave helper ---
     def setupP1Devices(self):
-        p1_addresses = str(self._read_migrated_parameter("P1Addresses", "Mode5", ""))
+        p1_addresses = self._param("P1Addresses")
         if p1_addresses:
             paramList = p1_addresses.split(";")
             if len(paramList) == 5:
@@ -345,7 +345,7 @@ class BasePlugin:
 
             prefixes = set(addr.split(".")[0] for addr in valid_addresses)
             detected_prefix = max(prefixes, key=lambda p: sum(1 for a in valid_addresses if a.startswith(p + ".")))
-            toon_version = str(self._read_migrated_parameter("ToonVersion", "Mode4", "v2"))
+            toon_version = self._param("ToonVersion", "v2")
             suffixes = ["1","3","5","4","6"] if toon_version == "v1" else ["1","4","6","5","7"]
             self.ia_gas, self.ia_ednt, self.ia_edlt, self.ia_ernt, self.ia_erlt = [
                 f"{detected_prefix}.{s}" for s in suffixes
@@ -361,18 +361,18 @@ class BasePlugin:
 
     # --- onStart ---
     def onStart(self):
-        Domoticz.Log(f"Starting Plugin")
+        Domoticz.Log("Starting Plugin")
 
-        self.heartbeat_interval = int(self._read_migrated_parameter("RefreshInterval", "Mode2", "60"))
-        self.scene_interval = int(self._read_migrated_parameter("SceneRefreshInterval", "Mode1", "3600"))
+        self.fetch_interval = int(self._param("RefreshInterval", "60"))
+        self.scene_interval = int(self._param("SceneRefreshInterval", "3600"))
 
         self.loadConfig()
 
-        if str(self._read_migrated_parameter("EnableP1Data", "Mode3", "No")) == "Yes":
+        if self._param("EnableP1Data", "No") == "Yes":
             self.useZwave = True
             Domoticz.Log("P1-data Collection Enabled")
 
-        if self._read_migrated_boolean_parameter("EnableDebug", "Mode6", False, extra_truthy=("Debug",)):
+        if self._param("EnableDebug", "false").lower() in ("true", "1", "yes", "on"):
             Domoticz.Debugging(1)
             Domoticz.Log("Debug logging enabled")
             self._dumpConfigToLog()
@@ -445,7 +445,6 @@ class BasePlugin:
                 used=dev.get("used", 1),
                 image=dev.get("image")
             )
-            self._apply_device_icon(dev["unit"], dev.get("image"))
 
         if self.useZwave:
             self.setupP1Devices()
@@ -454,12 +453,15 @@ class BasePlugin:
             nv = 1 if self.useSummerMode else 0
             Devices[summerMode].Update(nValue=nv, sValue="On" if self.useSummerMode else "Off")
 
-        # Set the heartbeat before the first fetch, so an error in the initial
-        # scene sync can't leave the plugin on the default heartbeat.
-        Domoticz.Heartbeat(self.heartbeat_interval)
-        self.fetchScenes()
+        Domoticz.Heartbeat(HEARTBEAT_SECS)
+        # First fetch (including the scenes) runs on the worker thread right
+        # away, so a Toon that is offline at startup doesn't block Domoticz.
+        # Its result is processed on the first heartbeat.
+        self._stop_event.clear()
+        self._triggerFetchCycle("normal", self.useZwave, self.useSummerMode,
+                                not self.isSummerModeActive(), None)
 
-        Domoticz.Log(f"Heartbeat interval: {self.heartbeat_interval} sec")
+        Domoticz.Log(f"Refresh interval: {self.fetch_interval} sec")
         si = self.scene_interval
         if si < 60:
             Domoticz.Log(f"Scenes refresh interval: {si} sec")
@@ -469,6 +471,14 @@ class BasePlugin:
             Domoticz.Log(f"Scenes refresh interval: {si // 3600} hr")
 
     def onStop(self):
+        self._stop_event.set()
+        worker = self._worker
+        if worker is not None and worker.is_alive():
+            # A request in progress ends within its 10 s timeout; Domoticz
+            # itself waits about 10 s for plugin threads.
+            worker.join(timeout=9)
+            if worker.is_alive():
+                Domoticz.Error("Toon fetch thread did not stop in time.")
         try:
             self.session.close()
         except Exception:
@@ -498,15 +508,15 @@ class BasePlugin:
                 # (e.g. a script switching by a level name Domoticz could not resolve).
                 Domoticz.Log("Ignoring scene command with level 0 (no valid scene selected).")
                 return
-            temp = self.scene_map.get(str(scene_level), None)
-            if temp is not None and not self.isSummerModeActive():
-                if self.commandFetchJson(f"/happ_thermstat?action=setSetpoint&Setpoint={int(temp*100)}", f"scene setpoint {temp:.1f}") is not None:
-                    UpdateDevice(setTemp, 0, str(temp))
-            state_map = {10: 3, 20: 2, 30: 1, 40: 0}
-            newState = state_map.get(scene_level, None)
+            newState = SCENE_TO_STATE.get(scene_level, None)
             if newState is not None:
+                # changeSchemeState also sets the scene's temperature on the
+                # Toon, so no separate setSetpoint is needed.
                 if self.commandFetchJson(f"/happ_thermstat?action=changeSchemeState&state=2&temperatureState={newState}", "scene change") is not None:
                     UpdateDevice(scene, 0, str(scene_level))
+                    temp = self.scene_map.get(str(scene_level))
+                    if temp is not None and not self.isSummerModeActive():
+                        UpdateDevice(setTemp, 0, "%.1f" % temp)
             else:
                 # "Manual" (or any scene without a mapped Toon state) doesn't call the Toon
                 # API, but the selector's new value still needs to be confirmed/persisted
@@ -525,7 +535,7 @@ class BasePlugin:
                 self.useSummerMode = enabled
                 UpdateDevice(summerMode, 1 if enabled else 0, "On" if enabled else "Off")
                 if not enabled:
-                    self.fetchScenes()
+                    self._scenes_refresh_pending = True
 
     def isSummerModeActive(self):
         return self.useSummerMode and summerMode in Devices and Devices[summerMode].nValue == 1
@@ -564,16 +574,14 @@ class BasePlugin:
         Domoticz.Log(f"Connection failed. Cooldown started of {seconds}s, next attempt in {seconds // 60} minutes.")
 
     def isExpectedDowntime(self):
-        try:
-            now = datetime.now().time()
-            start = datetime.strptime(self.expectedDowntimeStart, "%H:%M").time()
-            end = datetime.strptime(self.expectedDowntimeEnd, "%H:%M").time()
-            if start <= end:
-                return start <= now <= end
-            return now >= start or now <= end
-        except Exception as e:
-            Domoticz.Error(f"Invalid downtime configuration: {e}")
-            return False
+        """True during the Toon's daily reboot window. Thread-safe: no logging
+        (the times are validated in loadConfig)."""
+        now = datetime.now().time()
+        start = datetime.strptime(self.expectedDowntimeStart, "%H:%M").time()
+        end = datetime.strptime(self.expectedDowntimeEnd, "%H:%M").time()
+        if start <= end:
+            return start <= now <= end
+        return now >= start or now <= end
 
     def onHeartbeat(self):
         # Process any fetch cycle(s) the background worker finished since the
@@ -602,7 +610,15 @@ class BasePlugin:
         else:
             mode = "normal"
 
-        self.sceneCounter += self.heartbeat_interval
+        now = time()
+        due = (
+            mode == "cooldown_test"
+            or now - self._lastFetchStart >= self.fetch_interval - 1
+            or self._pending_scheme_state is not None
+            or self._scenes_refresh_pending
+        )
+        if not due:
+            return
 
         # A worker that is still running keeps its slot. Return before taking
         # the pending scheme state / scene refresh, so they are sent by the
@@ -623,10 +639,8 @@ class BasePlugin:
         self._scenes_refresh_pending = False
 
         want_scenes = (not self.isSummerModeActive()) and (
-            scenes_refresh_needed or self.sceneCounter >= self.scene_interval
+            scenes_refresh_needed or now - self._lastSceneTime >= self.scene_interval
         )
-        if want_scenes:
-            self.sceneCounter = 0
 
         self._triggerFetchCycle(mode, self.useZwave, self.useSummerMode, want_scenes, pending_scheme_state)
 
@@ -638,87 +652,85 @@ class BasePlugin:
                 Domoticz.Debug("Fetch cycle already in progress, skipping this heartbeat trigger.")
                 return
             self._fetch_in_progress = True
+        self._lastFetchStart = time()
+        if want_scenes:
+            self._lastSceneTime = self._lastFetchStart
 
-        threading.Thread(
+        self._worker = threading.Thread(
             target=self._fetchWorker,
             args=(mode, want_zwave, want_summer, want_scenes, pending_scheme_state),
+            name="ToonFetch",
             daemon=True
-        ).start()
+        )
+        self._worker.start()
 
     def _fetchWorker(self, mode, want_zwave, want_summer, want_scenes, pending_scheme_state):
-        """Runs on a background thread. Does ONLY fetchJson() calls (which
-        themselves never touch Devices) for this cycle and hands the raw
-        results back through self._result_queue - it must never touch
-        Devices[...] or call UpdateDevice(), that happens in
-        _processFetchResult() on the main thread instead."""
-        result = {"mode": mode, "want_scenes": want_scenes, "started": time()}
-        # Route every fetchJson() on this thread through the worker session.
+        """Runs on a background thread. Only does HTTP requests and hands the
+        raw results back through self._result_queue. It never calls Domoticz.*,
+        touches Devices[...] or changes plugin state: fetch errors are
+        collected in result["errors"] and handled by _processFetchResult()
+        on the main thread."""
+        result = {"mode": mode, "want_scenes": want_scenes, "started": time(), "errors": []}
+        # Route every fetchJson() on this thread through the worker session,
+        # and collect its errors instead of logging them here.
         self._thread_local.session = self.worker_session
+        self._thread_local.errors = result["errors"]
         try:
             if pending_scheme_state is not None:
-                self.fetchJson(
+                done = self.fetchJson(
                     f"/happ_thermstat?action=changeSchemeState&state=2&temperatureState={pending_scheme_state}",
+                    critical=False, quiet=True
+                )
+                result["scheme_state_failed"] = done is None
+
+            thermostat_data = self.fetchJson("/happ_thermstat?action=getThermostatInfo")
+            result["thermostat"] = thermostat_data
+            if thermostat_data is None:
+                # Toon unreachable: the other requests would only wait for
+                # their timeouts as well.
+                return
+
+            result["rrd"] = self._fetchRrdBoilerValues()
+
+            if self.useBoilerValuesFile and time() >= self._boilerValuesSkipUntil:
+                result["boiler_raw"] = self.fetchJson(BOILER_VALUES_PATH, critical=False, notFoundSentinel=True)
+                result["boiler_fetched"] = True
+
+            if want_zwave and not self._stop_event.is_set():
+                result["zwave"] = self.fetchJson("/hdrv_zwave?action=getDevices.json", critical=False)
+
+            if want_summer and not self._stop_event.is_set():
+                result["summer"] = self.fetchJson("/tsc/tscSettings.userSettings.json", critical=False)
+
+            if want_scenes and not self._stop_event.is_set():
+                result["scenes_config"] = self.fetchJson(
+                    "/hcb_config?action=getObjectConfigTree&package=happ_thermstat&internalAddress=thermostatStates",
                     critical=False
                 )
-
-            if mode == "cooldown_test":
-                test = self.fetchJson("/happ_thermstat?action=getThermostatInfo")
-                result["thermostat"] = test
-                if test is not None:
-                    result["rrd"] = self._fetchRrdBoilerValues()
-                    if self.useBoilerValuesFile:
-                        result["boiler"], _ = self._fetchBoilerValues()
-                    if want_zwave:
-                        result["zwave"] = self.fetchJson("/hdrv_zwave?action=getDevices.json", critical=False)
-                    if want_summer:
-                        result["summer"] = self.fetchJson("/tsc/tscSettings.userSettings.json", critical=False)
-                    if want_scenes:
-                        result["scenes_config"] = self.fetchJson(
-                            "/hcb_config?action=getObjectConfigTree&package=happ_thermstat&internalAddress=thermostatStates",
-                            critical=False
-                        )
-                        result["scenes_thermostat"] = test
-            else:
-                thermostat_data = self.fetchJson("/happ_thermstat?action=getThermostatInfo")
-                result["thermostat"] = thermostat_data
-                result["thermostat_ok"] = thermostat_data is not None
-
-                result["rrd"] = self._fetchRrdBoilerValues()
-
-                if self.useBoilerValuesFile:
-                    boiler_data, boiler_ok = self._fetchBoilerValues()
-                    result["boiler"] = boiler_data
-                    result["boiler_ok"] = boiler_ok
-                else:
-                    result["boiler"] = None
-                    result["boiler_ok"] = True
-
-                if want_zwave:
-                    zw = self.fetchJson("/hdrv_zwave?action=getDevices.json", critical=False)
-                    result["zwave"] = zw
-                    result["zwave_ok"] = zw is not None
-
-                if want_summer:
-                    result["summer"] = self.fetchJson("/tsc/tscSettings.userSettings.json", critical=False)
-
-                if want_scenes:
-                    result["scenes_config"] = self.fetchJson(
-                        "/hcb_config?action=getObjectConfigTree&package=happ_thermstat&internalAddress=thermostatStates",
-                        critical=False
-                    )
-                    result["scenes_thermostat"] = (
-                        thermostat_data if thermostat_data is not None
-                        else self.fetchJson("/happ_thermstat?action=getThermostatInfo")
-                    )
+                result["scenes_fetched"] = True
         finally:
-            self._result_queue.put(result)
+            self._thread_local.errors = None
+            if not self._stop_event.is_set():
+                self._result_queue.put(result)
             with self._fetch_lock:
                 self._fetch_in_progress = False
 
     def _processFetchResult(self, result):
         """Processes one completed fetch cycle's raw data: all Devices[...]
-        reads/writes happen here, on the main thread. Mirrors the exact
-        sequencing the old synchronous onHeartbeat used."""
+        reads/writes and all logging happen here, on the main thread."""
+        for error in result.get("errors", []):
+            self._handleFetchError(*error)
+
+        if result.get("scheme_state_failed"):
+            Domoticz.Error("Toon command failed (scene change after setpoint): no response from Toon.")
+
+        cooldown_test = result["mode"] == "cooldown_test"
+        thermostat_data = result.get("thermostat")
+
+        if result.get("want_scenes") and not result.get("scenes_fetched"):
+            # Not fetched in this cycle (Toon unreachable): try again next cycle.
+            self._scenes_refresh_pending = True
+
         if result.get("started", 0) < self._lastCommandTime + STALE_RESULT_GRACE:
             # Fetched before (or right after) a command from Domoticz: it can
             # still report the previous scene/setpoint and would briefly undo
@@ -728,56 +740,38 @@ class BasePlugin:
                 self._scenes_refresh_pending = True
             return
 
-        if result["mode"] == "cooldown_test":
-            test = result.get("thermostat")
-            if test is None:
+        if thermostat_data is None:
+            if cooldown_test:
                 Domoticz.Error("No connection after cooldown. Check the device.")
-                return
-            Domoticz.Log("Connection restored after cooldown.")
-            self.updateThermostatDevices(test)
-            # boiler/Z-Wave fouten worden hier bewust niet bijgehouden (zie
-            # oorspronkelijke logica): na een cooldown willen we niet dat een
-            # optionele fout de verbindingsstatus beinvloedt of
-            # expectedDowntimeLogged reset.
-            boiler_data = self._mergeBoilerData(result.get("boiler"), test, result.get("rrd"))
-            if boiler_data:
-                self.updateBoilerDevices(boiler_data)
-            if self.useZwave:
-                zw = result.get("zwave")
-                if zw and (self.hasP1Addresses() or self.detectP1Addresses(zw)):
-                    self.updateZwaveDevices(zw)
-            if self.useSummerMode:
-                self._processSummerModeResult(result.get("summer"))
-            if result.get("want_scenes"):
-                self._processScenesResult(result.get("scenes_config"), result.get("scenes_thermostat"))
             return
+        if cooldown_test:
+            Domoticz.Log("Connection restored after cooldown.")
 
-        results = []
-        thermostat_data = result.get("thermostat")
-        results.append(result.get("thermostat_ok", False))
-        if thermostat_data:
-            self.updateThermostatDevices(thermostat_data)
+        self.updateThermostatDevices(thermostat_data)
 
-        boiler_data = self._mergeBoilerData(result.get("boiler"), thermostat_data, result.get("rrd"))
-        results.append(result.get("boiler_ok", False))
+        boiler_values, boiler_ok = self._processBoilerValuesResult(result)
+        boiler_data = self._mergeBoilerData(boiler_values, thermostat_data, result.get("rrd"))
         if boiler_data:
             self.updateBoilerDevices(boiler_data)
 
+        zwave_ok = True
         if self.useZwave:
             zw = result.get("zwave")
-            results.append(result.get("zwave_ok", False))
+            zwave_ok = zw is not None
             if zw and (self.hasP1Addresses() or self.detectP1Addresses(zw)):
                 self.updateZwaveDevices(zw)
 
         if self.useSummerMode:
             self._processSummerModeResult(result.get("summer"))
 
-        if all(results) and self.expectedDowntimeLogged:
+        # After a cooldown an optional boiler/Z-Wave error must not reset the
+        # expected-downtime state, so only a normal cycle checks it.
+        if not cooldown_test and boiler_ok and zwave_ok and self.expectedDowntimeLogged:
             Domoticz.Log("Connection restored after expected restart.")
             self.expectedDowntimeLogged = False
 
-        if result.get("want_scenes"):
-            self._processScenesResult(result.get("scenes_config"), result.get("scenes_thermostat"))
+        if result.get("scenes_fetched"):
+            self._processScenesResult(result.get("scenes_config"))
 
     def _processSummerModeResult(self, data):
         if data is None or 'summerMode' not in data:
@@ -788,8 +782,7 @@ class BasePlugin:
                 Domoticz.Log(f"Summer mode changed: {'Aan' if toon_summer_on else 'Uit'}")
                 UpdateDevice(summerMode, 1 if toon_summer_on else 0, "On" if toon_summer_on else "Off")
                 if not toon_summer_on:
-                    # Originally triggered an immediate fetchScenes() call here;
-                    # deferred to the next heartbeat cycle instead of blocking.
+                    # Refresh the scenes in the next heartbeat cycle.
                     self._scenes_refresh_pending = True
 
     def _fetchRrdBoilerValues(self):
@@ -809,17 +802,17 @@ class BasePlugin:
                 values[key] = value
         return values
 
-    def _fetchBoilerValues(self):
-        """Fetch boilervalues.txt on the worker thread.
+    def _processBoilerValuesResult(self, result):
+        """Handle the boilervalues.txt answer of a fetch cycle (main thread).
 
         Returns (data, ok). A 404 means the Toon is reachable but has no such
         file, so it counts as ok. After BOILER_VALUES_404_LIMIT consecutive 404s
         the file is skipped for BOILER_VALUES_RECHECK seconds; that is logged
         once and later re-checks stay at debug level."""
-        if time() < self._boilerValuesSkipUntil:
+        if not result.get("boiler_fetched"):
             return None, True
 
-        data = self.fetchJson(BOILER_VALUES_PATH, critical=False, notFoundSentinel=True)
+        data = result.get("boiler_raw")
         if data is NOT_FOUND:
             self._boilerValues404Count += 1
             if self._boilerValues404Count >= BOILER_VALUES_404_LIMIT:
@@ -827,7 +820,7 @@ class BasePlugin:
                 if not self._boilerValuesMissingLogged:
                     Domoticz.Log(
                         f"{BOILER_VALUES_PATH} not found on this Toon. Skipping it and using "
-                        "getThermostatInfo for boiler data (checked again once a day). "
+                        "getThermostatInfo and hcb_rrd for boiler data (checked again once a day). "
                         "Set UseBoilerValuesFile=no in config.txt to skip it from startup."
                     )
                     self._boilerValuesMissingLogged = True
@@ -860,6 +853,12 @@ class BasePlugin:
 
     # --- Fetch functies ---
     def fetchJson(self, path, critical=True, notFoundSentinel=False, quiet=False):
+        """GET a Toon API path and return the decoded JSON, or None on an error.
+
+        On the worker thread the error is only recorded (see _fetchWorker);
+        on the main thread it is handled straight away."""
+        if self._stop_event.is_set():
+            return None
         try:
             url = f"http://{Parameters['Address']}:{Parameters['Port']}{path}"
             session = getattr(self._thread_local, "session", self.session)
@@ -869,48 +868,43 @@ class BasePlugin:
             r.raise_for_status()
             return r.json()
         except Exception as e:
-            if self.isExpectedDowntime():
-                if not self.expectedDowntimeLogged:
-                    Domoticz.Debug(f"Expected downtime, fetch skipped ({path})")
-                    self.expectedDowntimeLogged = True
-                return None
+            error = (path, cleanError(e), critical, quiet, self.isExpectedDowntime())
+            errors = getattr(self._thread_local, "errors", None)
+            if errors is not None:
+                errors.append(error)
             else:
-                errorText = cleanError(e)
-                if critical:
-                    if self.errorCooldown == 0:
-                        Domoticz.Error(f"Fetch failed ({path}): {errorText}")
-                        self.startCooldown()
-                elif quiet:
-                    Domoticz.Debug(f"Optional fetch failed ({path}): {errorText}")
-                else:
-                    key = path
-                    now = time()
-                    last = self.optionalErrorLastLog.get(key, 0)
-                    if now - last >= OPTIONAL_ERROR_LOG_INTERVAL:
-                        Domoticz.Log(f"Optional fetch failed ({path}): {errorText}. Continuing without this data.")
-                        self.optionalErrorLastLog[key] = now
-                    else:
-                        Domoticz.Debug(f"Optional fetch still failing ({path}): {errorText}")
-                return None
+                self._handleFetchError(*error)
+            return None
 
-    # --- Scenes ophalen ---
-    def fetchScenes(self, thermostat_data=None):
-        """Blocking - used only from onStart() for the one-time initial scene
-        sync. The recurring heartbeat path uses _processScenesResult() with
-        data already fetched on the background worker instead."""
-        if self.isSummerModeActive():
-            Domoticz.Debug("Summer mode active, automatic scene refresh skipped.")
+    def _handleFetchError(self, path, errorText, critical, quiet, in_downtime):
+        """Log a failed fetch and start the cooldown when needed (main thread)."""
+        if in_downtime:
+            if not self.expectedDowntimeLogged:
+                Domoticz.Log(
+                    f"Toon not reachable during its expected restart "
+                    f"({self.expectedDowntimeStart}-{self.expectedDowntimeEnd}), errors are not logged."
+                )
+                self.expectedDowntimeLogged = True
             return
+        if critical:
+            if self.errorCooldown == 0:
+                Domoticz.Error(f"Fetch failed ({path}): {errorText}")
+                self.startCooldown()
+        elif quiet:
+            Domoticz.Debug(f"Optional fetch failed ({path}): {errorText}")
+        else:
+            now = time()
+            last = self.optionalErrorLastLog.get(path, 0)
+            if now - last >= OPTIONAL_ERROR_LOG_INTERVAL:
+                Domoticz.Log(f"Optional fetch failed ({path}): {errorText}. Continuing without this data.")
+                self.optionalErrorLastLog[path] = now
+            else:
+                Domoticz.Debug(f"Optional fetch still failing ({path}): {errorText}")
 
-        # critical=False gezet om onnodige cooldowns bij config-tree fouten te voorkomen
-        data = self.fetchJson("/hcb_config?action=getObjectConfigTree&package=happ_thermstat&internalAddress=thermostatStates", critical=False)
-        if thermostat_data is None:
-            thermostat_data = self.fetchJson("/happ_thermstat?action=getThermostatInfo")
-        self._processScenesResult(data, thermostat_data)
-
-    def _processScenesResult(self, data, thermostat_data):
-        """Devices[...]-touching part of a scene refresh, given already-fetched
-        data. Safe to call from the main thread only."""
+    def _processScenesResult(self, data):
+        """Update the scene temperatures from a getObjectConfigTree answer.
+        Main thread only. The active scene itself is synced from
+        getThermostatInfo in updateThermostatDevices()."""
         old_scene_map = self.scene_map.copy()
 
         if data and 'states' in data and len(data['states']) > 0:
@@ -919,8 +913,8 @@ class BasePlugin:
                 for s in data['states'][0]['state']:
                     id_ = int(s['id'][0])
                     temp = float(s['tempValue'][0]) / 100
-                    if id_ <= 3:
-                        new_scene_map[str(self.idToScene(id_))] = temp
+                    if id_ in STATE_TO_SCENE:
+                        new_scene_map[str(STATE_TO_SCENE[id_])] = temp
             except (KeyError, IndexError, TypeError, ValueError) as e:
                 # Keep the previous scene temperatures on an unexpected answer.
                 Domoticz.Error(f"Unexpected scene configuration from Toon, keeping previous scenes: {cleanError(e)}")
@@ -931,22 +925,19 @@ class BasePlugin:
             if self.scene_map != old_scene_map:
                 Domoticz.Log("Toon Scene settings updated.")
                 for scene_id, temp in sorted(self.scene_map.items()):
-                    scene_name = {10: "Weg", 20: "Slapen", 30: "Thuis", 40: "Comfort", 50: "Manual"}.get(int(scene_id), str(scene_id))
+                    scene_name = SCENE_LABELS.get(str(scene_id), str(scene_id))
                     Domoticz.Log(f"  {scene_name}: {temp:.1f}\u00B0C")
 
-        if thermostat_data and 'activeState' in thermostat_data:
-            active_state = SafeInt(thermostat_data['activeState'])
-            if active_state is None:
-                Domoticz.Debug(f"Unexpected activeState from Toon: {thermostat_data['activeState']!r}")
-                return
-            toon_scene = self.idToScene(active_state)
-            current_scene_val = SafeInt(Devices[scene].sValue) if scene in Devices else None
-            if current_scene_val != toon_scene:
-                UpdateDevice(scene, 0, str(toon_scene))
-
-    def idToScene(self, id_):
-        mapping = {0: 40, 1: 30, 2: 20, 3: 10}
-        return mapping.get(id_, 50)
+    def _syncSceneFromActiveState(self, value):
+        """Set the Scene selector to the Toon's activeState (main thread)."""
+        active_state = SafeInt(value)
+        if active_state is None:
+            Domoticz.Debug(f"Unexpected activeState from Toon: {value!r}")
+            return
+        toon_scene = STATE_TO_SCENE.get(active_state, SCENE_MANUAL)
+        current_scene_val = SafeInt(Devices[scene].sValue) if scene in Devices else None
+        if current_scene_val != toon_scene:
+            UpdateDevice(scene, 0, str(toon_scene))
 
     def updateSceneFromSetpoint(self, setpoint):
         if self.isSummerModeActive():
@@ -961,15 +952,13 @@ class BasePlugin:
         current_scene_val = SafeInt(Devices[scene].sValue) if scene in Devices else None
         if matched_scene_id is not None and current_scene_val != matched_scene_id:
             UpdateDevice(scene, 0, str(matched_scene_id))
-            state_map = {10: 3, 20: 2, 30: 1, 40: 0}
-            newState = state_map.get(matched_scene_id, None)
+            newState = SCENE_TO_STATE.get(matched_scene_id, None)
             if newState is not None:
-                # Originally pushed this to Toon immediately via a blocking
-                # fetchJson() call; deferred to the next heartbeat fetch cycle
-                # instead so this method (called from onCommand too) never blocks.
+                # Sent by the next heartbeat fetch cycle, so this method
+                # (called from onCommand too) never blocks.
                 self._pending_scheme_state = newState
-        elif matched_scene_id is None and current_scene_val != 50:
-            UpdateDevice(scene, 0, "50")
+        elif matched_scene_id is None and current_scene_val != SCENE_MANUAL:
+            UpdateDevice(scene, 0, str(SCENE_MANUAL))
 
     def updateThermostatDevices(self, Response):
         try:
@@ -981,15 +970,12 @@ class BasePlugin:
 
                 if not self.isSummerModeActive():
                     if 'activeState' in Response:
-                        toon_scene = self.idToScene(int(Response['activeState']))
-                        current_scene_val = SafeInt(Devices[scene].sValue) if scene in Devices else None
-                        if current_scene_val != toon_scene:
-                            UpdateDevice(scene, 0, str(toon_scene))
+                        self._syncSceneFromActiveState(Response['activeState'])
                     else:
                         self.updateSceneFromSetpoint(setpoint)
                 else:
                     Domoticz.Debug("Summer mode active, automatic scene sync from thermostat data skipped.")
-                self.updateProgramInfo(Response)
+            self.updateProgramInfo(Response)
             if 'programState' in Response:
                 prog_idx = int(Response['programState'])
                 if 0 <= prog_idx < len(programStates):
@@ -1012,7 +998,8 @@ class BasePlugin:
                 dt = datetime.fromtimestamp(int(Response["nextTime"]))
                 strNextTime = dt.strftime("%d-%m-%Y %H:%M:%S")
                 next_state = int(Response["nextState"])
-                strNextProgram = strPrograms[next_state] if 0 <= next_state < len(strPrograms) else str(next_state)
+                # nextState uses the Toon's temperature states (0=Comfort ... 3=Weg)
+                strNextProgram = SCENE_LABELS.get(str(STATE_TO_SCENE.get(next_state)), str(next_state))
                 strNextSetpoint = "%.1f" % (float(Response["nextSetpoint"]) / 100)
                 strInfo = f"Next program {strNextProgram} ({strNextSetpoint} C) at {strNextTime}"
             if programInfo in Devices and Devices[programInfo].sValue != strInfo:
@@ -1070,7 +1057,6 @@ class BasePlugin:
                 if unit not in Devices:
                     self.createDeviceIfNotExists(unit=unit, name=name, typeName="Temperature",
                                                  image=self.imageID)
-                    self._apply_device_icon(unit, self.imageID)
                 safe_update(unit, round(float(data[key]), 1), always=True)
 
         except Exception as e:
@@ -1194,13 +1180,23 @@ def latestRrdValue(data):
             return value
     return None
 
+def isValidHHMM(value):
+    """True for a 24-hour time in HH:MM format, e.g. '03:00'."""
+    if len(value) != 5:
+        return False
+    try:
+        datetime.strptime(value, "%H:%M")
+        return True
+    except ValueError:
+        return False
+
 def SafeInt(value):
     try:
         return int(value)
     except (ValueError, TypeError):
         return None
 
-def UpdateDevice(Unit, nValue, sValue, TimedOut=0, always=False):
+def UpdateDevice(Unit, nValue, sValue, always=False):
     try:
         if Unit in Devices:
             dev = Devices[Unit]
@@ -1210,9 +1206,8 @@ def UpdateDevice(Unit, nValue, sValue, TimedOut=0, always=False):
                 readable_old = old_s
 
                 if Unit == scene:
-                    scene_labels = {"10": "Weg", "20": "Slapen", "30": "Thuis", "40": "Comfort", "50": "Manual"}
-                    readable_new = scene_labels.get(str(sValue), str(sValue))
-                    readable_old = scene_labels.get(str(old_s), str(old_s))
+                    readable_new = SCENE_LABELS.get(str(sValue), str(sValue))
+                    readable_old = SCENE_LABELS.get(str(old_s), str(old_s))
                 elif Unit == autoProgram:
                     prog_labels = {"10": "Uit", "20": "Aan", "30": "Tijdelijk", "40": "Vakantie"}
                     readable_new = prog_labels.get(str(sValue), str(sValue))
@@ -1225,7 +1220,7 @@ def UpdateDevice(Unit, nValue, sValue, TimedOut=0, always=False):
                     readable_new = "Aan" if str(sValue) == "On" else "Uit"
                     readable_old = "Aan" if str(old_s) == "On" else "Uit"
 
-                dev.Update(nValue=nValue, sValue=str(sValue), TimedOut=TimedOut)
+                dev.Update(nValue=nValue, sValue=str(sValue))
 
                 silent_units = [
                     gas, electricity, genElectricity, p1electricity,

@@ -1,0 +1,336 @@
+"""Unit tests for the Toon plugin, against a fake Domoticz and a fake Toon.
+
+Run from the repository root:  python3 -m unittest discover -s tests -v
+Needs only the 'requests' package.
+"""
+import builtins
+import importlib.util
+import json
+import os
+import shutil
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+TESTS_DIR = os.path.dirname(os.path.abspath(__file__))
+REPO_DIR = os.path.dirname(TESTS_DIR)
+sys.path.insert(0, TESTS_DIR)
+
+import Domoticz  # noqa: E402  (the fake module in this folder)
+
+
+class FakeToon:
+    """Local HTTP server that answers like a rooted Toon."""
+
+    def __init__(self):
+        self.up = True
+        self.slow = 0.0
+        self.requests = []
+        # temperatureState -> setpoint * 100 (0=Comfort, 1=Thuis, 2=Slapen, 3=Weg)
+        self.temps = {0: 2000, 1: 1940, 2: 1600, 3: 1200}
+        self.active = 1
+        toon = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_GET(self):
+                toon.requests.append(self.path)
+                if toon.slow:
+                    time.sleep(toon.slow)
+                if not toon.up:
+                    self.send_response(500)
+                    self.end_headers()
+                    return
+                body = toon.answer(self.path)
+                if body is None:
+                    self.send_response(404)
+                    self.end_headers()
+                    return
+                data = json.dumps(body).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(data)
+
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.port = self.server.server_port
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+
+    def answer(self, path):
+        if "getThermostatInfo" in path:
+            return {
+                "currentTemp": "2050", "currentSetpoint": str(self.temps[self.active]),
+                "activeState": str(self.active), "programState": "1", "burnerInfo": "0",
+                "nextProgram": "1", "nextSetpoint": "1600", "nextTime": "1800000000", "nextState": "2",
+                "currentModulationLevel": "30", "currentInternalBoilerSetpoint": "45",
+            }
+        if "getObjectConfigTree" in path:
+            return {"states": [{"state": [
+                {"id": [str(i)], "tempValue": [str(t)]} for i, t in self.temps.items()
+            ]}]}
+        if "hcb_rrd" in path:
+            return {str(int(time.time()) - 60): 1.6} if "Pressure" in path else {}
+        if "changeSchemeState" in path or "setSetpoint" in path:
+            return {"result": "ok"}
+        if "getDevices" in path:
+            return {
+                "dev_2.1": {"internalAddress": "2.1", "CurrentGasQuantity": "1234"},
+                "dev_2.4": {"internalAddress": "2.4", "CurrentElectricityQuantity": "1000",
+                            "CurrentElectricityFlow": "300"},
+                "dev_2.6": {"internalAddress": "2.6", "CurrentElectricityQuantity": "2000",
+                            "CurrentElectricityFlow": "0"},
+            }
+        return None  # boilervalues.txt and anything else: 404
+
+    def stop(self):
+        self.server.shutdown()
+        self.server.server_close()
+
+
+class ToonPluginTest(unittest.TestCase):
+
+    def setUp(self):
+        Domoticz.reset()
+        self.toon = FakeToon()
+        self.home = tempfile.mkdtemp()
+        for name in ("config.example.txt", "Toon.zip", "Toon_inv.zip"):
+            shutil.copy(os.path.join(REPO_DIR, name), self.home)
+        builtins.Parameters = {
+            "Address": "127.0.0.1", "Port": str(self.toon.port), "HomeFolder": self.home + "/",
+            "RefreshInterval": "60", "SceneRefreshInterval": "3600", "EnableP1Data": "Yes",
+            "ToonVersion": "v2", "P1Addresses": "", "EnableDebug": "false",
+        }
+        # A fresh plugin module per test (it keeps state in a module-level _plugin).
+        spec = importlib.util.spec_from_file_location("toon_plugin", os.path.join(REPO_DIR, "plugin.py"))
+        self.plugin = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(self.plugin)
+        self.p = self.plugin._plugin
+
+    def tearDown(self):
+        self.p._stop_event.set()
+        if self.p._worker is not None:
+            self.p._worker.join(5)
+        self.toon.stop()
+        shutil.rmtree(self.home, ignore_errors=True)
+
+    # --- helpers ---
+    def wait_for_worker(self):
+        for _ in range(200):
+            with self.p._fetch_lock:
+                if not self.p._fetch_in_progress:
+                    return
+            time.sleep(0.02)
+        self.fail("worker did not finish")
+
+    def drain(self):
+        """Wait for the running cycle and process its result, without
+        starting a new one (so the next onHeartbeat starts a fresh cycle)."""
+        self.wait_for_worker()
+        while not self.p._result_queue.empty():
+            self.p._processFetchResult(self.p._result_queue.get_nowait())
+
+    def start(self):
+        self.plugin.onStart()
+        self.wait_for_worker()
+        self.plugin.onHeartbeat()
+        self.drain()
+        # Poll on every heartbeat in the tests (the real interval is tested separately).
+        self.p.fetch_interval = 0
+
+    def cycle(self):
+        """One heartbeat that starts a cycle, plus the heartbeat that processes it."""
+        self.wait_for_worker()
+        self.plugin.onHeartbeat()
+        self.wait_for_worker()
+        self.plugin.onHeartbeat()
+
+    def assertNoWorkerDomoticzCalls(self):
+        self.assertEqual(Domoticz.OFF_THREAD, [], "Domoticz was called from the worker thread")
+
+    # --- tests ---
+    def test_start_does_not_block_and_loads_everything(self):
+        started = time.time()
+        self.plugin.onStart()
+        self.assertLess(time.time() - started, 1.0)
+        self.wait_for_worker()
+        self.plugin.onHeartbeat()
+        self.assertEqual(self.p.scene_map, {"40": 20.0, "30": 19.4, "20": 16.0, "10": 12.0})
+        self.assertEqual(Devices[4].sValue, "30")      # activeState 1 -> Thuis
+        self.assertEqual(Devices[1].sValue, "20.5")    # temperature
+        self.assertEqual(Devices[5].sValue, "1.6")     # pressure from hcb_rrd
+        self.assertEqual(Devices[12].sValue, "30")     # modulation from getThermostatInfo
+        self.assertEqual(self.p.ia_gas, "2.1")         # P1 detected from Z-Wave data
+        self.assertEqual(Devices[7].sValue, "1234")    # gas
+        self.assertEqual(Devices[10].sValue, "1000;2000;0;0;300;0")
+        self.assertTrue(os.path.isfile(os.path.join(self.home, "config.txt")))
+        self.assertNoWorkerDomoticzCalls()
+
+    def test_boilervalues_skipped_after_three_404s(self):
+        self.start()
+        self.cycle()
+        self.cycle()
+        self.assertGreater(self.p._boilerValuesSkipUntil, time.time())
+        before = len(self.toon.requests)
+        self.cycle()
+        self.assertFalse(any("boilervalues" in r for r in self.toon.requests[before:]))
+        self.assertNoWorkerDomoticzCalls()
+
+    def test_scene_command_sends_one_command(self):
+        self.start()
+        self.toon.active = 3   # Toon on Weg, so the scene changes
+        self.cycle()
+        self.drain()
+        self.toon.requests.clear()
+        self.plugin.onCommand(4, "Set Level", 30, 0)   # Thuis = 19.4
+        self.assertEqual(self.toon.requests,
+                         ["/happ_thermstat?action=changeSchemeState&state=2&temperatureState=1"])
+        self.assertEqual(Devices[4].sValue, "30")
+        self.assertEqual(Devices[2].sValue, "19.4")    # setpoint from the scene map
+
+    def test_polls_only_every_refresh_interval(self):
+        self.start()
+        self.p.fetch_interval = 60
+        self.toon.requests.clear()
+        for _ in range(3):
+            self.plugin.onHeartbeat()
+            self.wait_for_worker()
+        self.assertEqual(self.toon.requests, [])
+        self.assertEqual(Domoticz.HEARTBEAT, [10])
+        self.p._lastFetchStart -= 61
+        self.plugin.onHeartbeat()
+        self.wait_for_worker()
+        self.assertTrue(any("getThermostatInfo" in r for r in self.toon.requests))
+
+    def test_new_devices_get_a_valid_start_value_and_icon_is_not_forced(self):
+        self.start()
+        self.assertEqual(Devices[8].updates[0], "0;0")   # kWh start value, before the first reading
+        Devices[1].Image = 55                            # user picked another icon
+        self.plugin.onStop()
+        spec = importlib.util.spec_from_file_location("toon_plugin2", os.path.join(REPO_DIR, "plugin.py"))
+        plugin2 = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(plugin2)
+        plugin2.onStart()
+        plugin2._plugin._worker.join(5)
+        self.assertEqual(Devices[1].Image, 55)
+        plugin2.onStop()
+
+    def test_program_info_and_downtime_logging(self):
+        self.start()
+        self.assertTrue(Devices[6].sValue.startswith("Next program Slapen (16.0 C)"), Devices[6].sValue)
+        self.p.expectedDowntimeStart, self.p.expectedDowntimeEnd = "00:00", "23:59"
+        self.toon.up = False
+        Domoticz.LOG.clear()
+        self.cycle()
+        self.cycle()
+        restarts = [m for l, m in Domoticz.LOG if "expected restart" in m]
+        self.assertEqual(len(restarts), 1)
+        self.assertFalse(any(l == "Error" for l, _ in Domoticz.LOG))
+        self.assertEqual(self.p.errorCooldown, 0)
+
+    def test_setpoint_matching_a_scene_is_sent_by_the_worker(self):
+        self.start()
+        self.plugin.onCommand(2, "Set Level", 16.0, 0)  # = Slapen
+        self.assertEqual(self.p._pending_scheme_state, 2)
+        self.assertEqual(Devices[4].sValue, "20")
+        self.toon.requests.clear()
+        self.wait_for_worker()
+        self.plugin.onHeartbeat()
+        self.wait_for_worker()
+        self.assertIn("/happ_thermstat?action=changeSchemeState&state=2&temperatureState=2",
+                      self.toon.requests)
+        self.assertNoWorkerDomoticzCalls()
+
+    def test_offline_toon_stops_cycle_early_and_starts_cooldown(self):
+        self.start()
+        self.toon.up = False
+        self.toon.requests.clear()
+        Domoticz.LOG.clear()
+        self.p._lastSceneTime = 0   # a scene refresh is due
+        self.plugin.onHeartbeat()
+        self.wait_for_worker()
+        self.assertEqual(len(self.toon.requests), 1)  # only getThermostatInfo
+        self.plugin.onHeartbeat()
+        self.assertEqual(self.p.errorCooldown, 300)
+        self.assertTrue(any(level == "Error" and "Fetch failed" in msg for level, msg in Domoticz.LOG))
+        self.assertTrue(self.p._scenes_refresh_pending)
+        self.assertNoWorkerDomoticzCalls()
+
+    def test_connection_restored_after_cooldown(self):
+        self.start()
+        self.p.errorCooldown = 300
+        self.p.lastErrorTime = time.time() - 400
+        Domoticz.LOG.clear()
+        self.plugin.onHeartbeat()
+        self.wait_for_worker()
+        self.plugin.onHeartbeat()
+        self.assertTrue(any("Connection restored after cooldown" in msg for _, msg in Domoticz.LOG))
+
+    def test_failed_scene_change_after_setpoint_is_reported(self):
+        self.start()
+        self.plugin.onCommand(2, "Set Level", 16.0, 0)
+        self.toon.up = False
+        Domoticz.LOG.clear()
+        self.wait_for_worker()
+        self.plugin.onHeartbeat()
+        self.wait_for_worker()
+        self.plugin.onHeartbeat()
+        self.assertTrue(any(level == "Error" and "scene change after setpoint" in msg
+                            for level, msg in Domoticz.LOG))
+
+    def test_summer_mode_off_does_not_fetch_on_main_thread(self):
+        self.start()
+        self.toon.requests.clear()
+        self.plugin.onCommand(14, "Off", 0, 0)
+        self.assertEqual(self.toon.requests, [])
+        self.assertTrue(self.p._scenes_refresh_pending)
+
+    def test_on_stop_waits_for_a_slow_worker(self):
+        self.start()
+        self.toon.slow = 2
+        self.p._lastCommandTime = 0
+        self.plugin.onHeartbeat()
+        time.sleep(0.2)
+        self.plugin.onStop()
+        self.assertFalse(self.p._worker.is_alive())
+        self.assertNoWorkerDomoticzCalls()
+
+    def test_missing_meter_reading_never_writes_zero(self):
+        self.start()
+        before = list(Devices[8].updates)
+        self.p.updateZwaveDevices({"dev_2.1": {"internalAddress": "2.1", "CurrentGasQuantity": "nan"}})
+        self.assertEqual(Devices[8].updates, before)
+        self.assertEqual(Devices[7].sValue, "1234")
+
+
+class HelperTest(unittest.TestCase):
+
+    def setUp(self):
+        builtins.Devices = {}
+        spec = importlib.util.spec_from_file_location("toon_plugin_helpers", os.path.join(REPO_DIR, "plugin.py"))
+        self.plugin = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(self.plugin)
+
+    def test_valid_hhmm(self):
+        self.assertTrue(self.plugin.isValidHHMM("03:00"))
+        self.assertTrue(self.plugin.isValidHHMM("23:59"))
+        self.assertFalse(self.plugin.isValidHHMM("25:00"))
+        self.assertFalse(self.plugin.isValidHHMM("3:00"))
+
+    def test_latest_rrd_value(self):
+        self.assertEqual(self.plugin.latestRrdValue({"100": 1.2, "200": 1.5, "300": "nan"}), 1.5)
+        self.assertIsNone(self.plugin.latestRrdValue({}))
+        self.assertIsNone(self.plugin.latestRrdValue(None))
+
+    def test_scene_maps_are_consistent(self):
+        for level, state in self.plugin.SCENE_TO_STATE.items():
+            self.assertEqual(self.plugin.STATE_TO_SCENE[state], level)
+            self.assertIn(str(level), self.plugin.SCENE_LABELS)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -3,11 +3,13 @@
 DowntimeStart=03:00
 DowntimeEnd=04:00
 
-# Summer mode device: set to 'yes' to create a Summer Mode switch and poll summermode.json
-# Set to 'no' to disable summer mode entirely (default)
+# Summer mode: set to 'yes' to follow the Toon's summer mode (read from
+# /tsc/tscSettings.userSettings.json) and stop the automatic scene sync while it is on.
+# The Zomermodus switch in Domoticz changes this value too. Default: no
 SummerMode=no
 
 # Set to 'no' if your Toon has no working /boilerstatus/boilervalues.txt.
-# Boiler modulation and boiler setpoint are then taken from getThermostatInfo
-# (boiler pressure is only available from boilervalues.txt). Default: yes
+# Boiler modulation and boiler setpoint are then taken from getThermostatInfo,
+# and boiler pressure (plus flow/return temperature on a patched Toon) from the
+# hcb_rrd loggers. Default: yes
 UseBoilerValuesFile=yes
