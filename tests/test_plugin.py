@@ -139,6 +139,8 @@ class ToonPluginTest(unittest.TestCase):
         self.wait_for_worker()
         self.plugin.onHeartbeat()
         self.drain()
+        # Poll on every heartbeat in the tests (the real interval is tested separately).
+        self.p.fetch_interval = 0
 
     def cycle(self):
         """One heartbeat that starts a cycle, plus the heartbeat that processes it."""
@@ -178,14 +180,57 @@ class ToonPluginTest(unittest.TestCase):
         self.assertFalse(any("boilervalues" in r for r in self.toon.requests[before:]))
         self.assertNoWorkerDomoticzCalls()
 
-    def test_scene_setpoint_is_rounded(self):
+    def test_scene_command_sends_one_command(self):
         self.start()
+        self.toon.active = 3   # Toon on Weg, so the scene changes
+        self.cycle()
+        self.drain()
         self.toon.requests.clear()
         self.plugin.onCommand(4, "Set Level", 30, 0)   # Thuis = 19.4
-        self.assertIn("/happ_thermstat?action=setSetpoint&Setpoint=1940", self.toon.requests)
-        self.assertIn("/happ_thermstat?action=changeSchemeState&state=2&temperatureState=1",
-                      self.toon.requests)
+        self.assertEqual(self.toon.requests,
+                         ["/happ_thermstat?action=changeSchemeState&state=2&temperatureState=1"])
         self.assertEqual(Devices[4].sValue, "30")
+        self.assertEqual(Devices[2].sValue, "19.4")    # setpoint from the scene map
+
+    def test_polls_only_every_refresh_interval(self):
+        self.start()
+        self.p.fetch_interval = 60
+        self.toon.requests.clear()
+        for _ in range(3):
+            self.plugin.onHeartbeat()
+            self.wait_for_worker()
+        self.assertEqual(self.toon.requests, [])
+        self.assertEqual(Domoticz.HEARTBEAT, [10])
+        self.p._lastFetchStart -= 61
+        self.plugin.onHeartbeat()
+        self.wait_for_worker()
+        self.assertTrue(any("getThermostatInfo" in r for r in self.toon.requests))
+
+    def test_new_devices_get_a_valid_start_value_and_icon_is_not_forced(self):
+        self.start()
+        self.assertEqual(Devices[8].updates[0], "0;0")   # kWh start value, before the first reading
+        Devices[1].Image = 55                            # user picked another icon
+        self.plugin.onStop()
+        spec = importlib.util.spec_from_file_location("toon_plugin2", os.path.join(REPO_DIR, "plugin.py"))
+        plugin2 = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(plugin2)
+        plugin2.onStart()
+        plugin2._plugin._worker.join(5)
+        self.assertEqual(Devices[1].Image, 55)
+        plugin2.onStop()
+
+    def test_program_info_and_downtime_logging(self):
+        self.start()
+        self.assertTrue(Devices[6].sValue.startswith("Next program Slapen (16.0 C)"), Devices[6].sValue)
+        self.p.expectedDowntimeStart, self.p.expectedDowntimeEnd = "00:00", "23:59"
+        self.toon.up = False
+        Domoticz.LOG.clear()
+        self.cycle()
+        self.cycle()
+        restarts = [m for l, m in Domoticz.LOG if "expected restart" in m]
+        self.assertEqual(len(restarts), 1)
+        self.assertFalse(any(l == "Error" for l, _ in Domoticz.LOG))
+        self.assertEqual(self.p.errorCooldown, 0)
 
     def test_setpoint_matching_a_scene_is_sent_by_the_worker(self):
         self.start()
@@ -205,7 +250,7 @@ class ToonPluginTest(unittest.TestCase):
         self.toon.up = False
         self.toon.requests.clear()
         Domoticz.LOG.clear()
-        self.p.sceneCounter = 10 ** 6   # a scene refresh is due
+        self.p._lastSceneTime = 0   # a scene refresh is due
         self.plugin.onHeartbeat()
         self.wait_for_worker()
         self.assertEqual(len(self.toon.requests), 1)  # only getThermostatInfo
