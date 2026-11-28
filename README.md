@@ -2,7 +2,7 @@
 ![Status](https://img.shields.io/badge/Status-Stable-brightgreen)
 ![Domoticz](https://img.shields.io/badge/Domoticz-Python%20Plugin%20Framework-blue)
 ![Python](https://img.shields.io/badge/Python-3.x-yellow)
-![License](https://img.shields.io/badge/License-MIT-lightgrey)
+![License](https://img.shields.io/badge/License-GPL--2.0-lightgrey)
 
 A Python plugin to interface Domoticz with a **rooted Toon thermostat**.
 
@@ -125,6 +125,8 @@ Enable Summer Mode by adding the following line to `config.txt`:
 SummerMode=yes
 ```
 
+You can also use the **Zomermodus** switch in Domoticz: it writes `SummerMode=yes/no` to `config.txt` for you.
+
 Set it back to `no` (or remove the line) to disable it:
 
 ```ini
@@ -132,6 +134,10 @@ SummerMode=no
 ```
 
 > ⚠️ **Prerequisite**: Summer Mode requires the symlink on the Toon described in the [Installation](#-installation) section (step 3). Without it, the plugin cannot read the `tscSettings.userSettings.json` file and Summer Mode will not function.
+
+### 🔥 Boiler values (`UseBoilerValuesFile`)
+
+Some Toons have no working `/boilerstatus/boilervalues.txt`. Set `UseBoilerValuesFile=no` to skip that file from the start; boiler modulation and setpoint then come from `getThermostatInfo`, and boiler pressure from the `hcb_rrd` loggers. Without this setting the plugin stops asking for the file by itself after three 404 answers (and checks again once a day).
 
 ---
 
@@ -180,3 +186,15 @@ A list of the devices created by the plugin in your Domoticz Devices tab.
 
 
 **Boiler flow/return temperature:** on a Toon with the `happ_thermstat` logger patch (which restores the `thermstat_boilerTemp` and `thermstat_boilerRetTemp` loggers), the plugin also creates **Ketel aanvoer** and **Ketel retour** temperature devices as soon as the first reading comes in. Boiler pressure is read from the `thermstat_boilerChPressure` logger as well, so it keeps working on Toons without `/boilerstatus/boilervalues.txt`.
+
+---
+
+## 🧪 Tests
+
+The tests run the plugin against a fake Domoticz module and a local fake Toon, so no Domoticz or Toon is needed:
+
+```bash
+python3 -m unittest discover -s tests -v
+```
+
+They also run on GitHub for every pull request.
