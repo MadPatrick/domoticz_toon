@@ -1,8 +1,8 @@
 """
-<plugin key="RootedToonPlug" name="Toon Rooted" author="MadPatrick" version="2.11.1" externallink="https://github.com/MadPatrick/domoticz_toon">
+<plugin key="RootedToonPlug" name="Toon Rooted" author="MadPatrick" version="2.12.0" externallink="https://github.com/MadPatrick/domoticz_toon">
       <description>
           <h2>Toon Rooted</h2>
-          <p><strong>Version:</strong> 2.11.1</p>
+          <p><strong>Version:</strong> 2.12.0</p>
           <p>Connects Domoticz to a rooted Toon thermostat through its local API.</p>
           <h3>Features</h3>
           <ul>
@@ -22,19 +22,21 @@
             </description>
         </param>
         <param field="Port" label="Port" width="150px" required="true" default="80" />
-        <param field="SceneRefreshInterval" label="Scene refresh interval" width="150px">
+        <param field="FastRefreshInterval" label="Fast refresh interval" width="150px">
             <description>
                 <h4 style="margin:14px 0 6px 0; border-top:1px solid #ccc; padding-top:8px;">Polling</h4>
+                <br/>Fast: thermostat (temperature, setpoint, program, burner, modulation).
+                <br/>Normal: boiler flow/return/pressure and P1/Z-Wave.
+                <br/>Slow: scenes and summer mode.
             </description>
             <options>
+                <option label="10s" value="10"/>
+                <option label="20s" value="20" default="true"/>
                 <option label="30s" value="30"/>
-                <option label="30m" value="1800"/>
-                <option label="1hr" value="3600" default="true"/>
-                <option label="2hr" value="7200"/>
-                <option label="6hr" value="21600"/>
+                <option label="1m" value="60"/>
             </options>
         </param>
-        <param field="RefreshInterval" label="Refresh interval" width="150px">
+        <param field="RefreshInterval" label="Normal refresh interval" width="150px">
             <options>
                 <option label="10s" value="10"/>
                 <option label="20s" value="20"/>
@@ -43,6 +45,15 @@
                 <option label="5m" value="300"/>
                 <option label="10m" value="600"/>
                 <option label="15m" value="900"/>
+            </options>
+        </param>
+        <param field="SceneRefreshInterval" label="Slow refresh interval" width="150px">
+            <options>
+                <option label="30s" value="30"/>
+                <option label="30m" value="1800"/>
+                <option label="1hr" value="3600" default="true"/>
+                <option label="2hr" value="7200"/>
+                <option label="6hr" value="21600"/>
             </options>
         </param>
         <param field="EnableP1Data" label="P1 data" width="150px">
@@ -151,12 +162,16 @@ class BasePlugin:
         self._p1DetectFailedLogged = False
         self._zwaveIncompleteLogged = False
         self._lastFetchStart = 0.0
-        self._lastSceneTime = 0.0
+        self._lastNormalTime = 0.0
+        self._lastSlowTime = 0.0
         self.errorCooldown = 0
         self.lastErrorTime = None
         self.optionalErrorLastLog = {}
         self.imageID = 0
         self.imageInvID = 0
+        # Three polling speeds: fast = thermostat, normal (fetch_interval) =
+        # boiler loggers and Z-Wave/P1, slow (scene_interval) = scenes and summer mode.
+        self.fast_interval = 20
         self.fetch_interval = 60
         self.scene_interval = 3600
         # Expected daily reboot window
@@ -197,6 +212,14 @@ class BasePlugin:
         # immediately; consumed by the next heartbeat fetch cycle.
         self._pending_scheme_state = None
         self._scenes_refresh_pending = False
+
+    def _intParam(self, field, default):
+        """A positive whole-number hardware setting, or *default*."""
+        try:
+            value = int(self._param(field, str(default)))
+        except (TypeError, ValueError):
+            return default
+        return value if value > 0 else default
 
     @staticmethod
     def _param(field, default=""):
@@ -367,8 +390,9 @@ class BasePlugin:
     def onStart(self):
         Domoticz.Log("Starting Plugin")
 
-        self.fetch_interval = int(self._param("RefreshInterval", "60"))
-        self.scene_interval = int(self._param("SceneRefreshInterval", "3600"))
+        self.fast_interval = self._intParam("FastRefreshInterval", 20)
+        self.fetch_interval = self._intParam("RefreshInterval", 60)
+        self.scene_interval = self._intParam("SceneRefreshInterval", 3600)
 
         self.loadConfig()
 
@@ -462,17 +486,26 @@ class BasePlugin:
         # away, so a Toon that is offline at startup doesn't block Domoticz.
         # Its result is processed on the first heartbeat.
         self._stop_event.clear()
-        self._triggerFetchCycle("normal", self.useZwave, self.useSummerMode,
+        self._triggerFetchCycle("normal", True, self.useZwave, self.useSummerMode,
                                 not self.isSummerModeActive(), None)
 
-        Domoticz.Log(f"Refresh interval: {self.fetch_interval} sec")
-        si = self.scene_interval
-        if si < 60:
-            Domoticz.Log(f"Scenes refresh interval: {si} sec")
-        elif si < 3600:
-            Domoticz.Log(f"Scenes refresh interval: {si // 60} min")
-        else:
-            Domoticz.Log(f"Scenes refresh interval: {si // 3600} hr")
+        Domoticz.Log(
+            f"Refresh intervals: fast (thermostat) {self._fmtInterval(self._fastInterval())}, "
+            f"normal (boiler, P1) {self._fmtInterval(self.fetch_interval)}, "
+            f"slow (scenes, summer mode) {self._fmtInterval(self.scene_interval)}"
+        )
+
+    @staticmethod
+    def _fmtInterval(seconds):
+        if seconds < 60:
+            return f"{seconds} sec"
+        if seconds < 3600:
+            return f"{seconds // 60} min"
+        return f"{seconds // 3600} hr"
+
+    def _fastInterval(self):
+        """The thermostat is never polled slower than the normal data."""
+        return min(self.fast_interval, self.fetch_interval)
 
     def onStop(self):
         self._stop_event.set()
@@ -635,11 +668,24 @@ class BasePlugin:
             mode = "normal"
 
         now = time()
+        # Three speeds share one worker cycle: every cycle reads the thermostat
+        # (fast); the boiler loggers and Z-Wave/P1 only when the normal
+        # interval has passed; scenes and summer mode when the slow one has.
+        want_normal = (
+            mode == "cooldown_test"
+            or now - self._lastNormalTime >= self.fetch_interval - 1
+        )
+        slow_due = now - self._lastSlowTime >= self.scene_interval
+        slow_wanted = (
+            (not self.isSummerModeActive() and (self._scenes_refresh_pending or slow_due))
+            or (self.useSummerMode and slow_due)
+        )
         due = (
             mode == "cooldown_test"
-            or now - self._lastFetchStart >= self.fetch_interval - 1
+            or want_normal
+            or now - self._lastFetchStart >= self._fastInterval() - 1
             or self._pending_scheme_state is not None
-            or self._scenes_refresh_pending
+            or slow_wanted
         )
         if not due:
             return
@@ -662,13 +708,14 @@ class BasePlugin:
         scenes_refresh_needed = self._scenes_refresh_pending
         self._scenes_refresh_pending = False
 
-        want_scenes = (not self.isSummerModeActive()) and (
-            scenes_refresh_needed or now - self._lastSceneTime >= self.scene_interval
-        )
+        want_scenes = (not self.isSummerModeActive()) and (scenes_refresh_needed or slow_due)
+        want_summer = self.useSummerMode and slow_due
 
-        self._triggerFetchCycle(mode, self.useZwave, self.useSummerMode, want_scenes, pending_scheme_state)
+        self._triggerFetchCycle(mode, want_normal, self.useZwave and want_normal, want_summer,
+                                want_scenes, pending_scheme_state)
 
-    def _triggerFetchCycle(self, mode, want_zwave, want_summer, want_scenes, pending_scheme_state):
+    def _triggerFetchCycle(self, mode, want_normal, want_zwave, want_summer, want_scenes,
+                           pending_scheme_state):
         """Starts the background worker for one heartbeat fetch cycle. Runs on
         the main thread; only starts a thread and returns immediately."""
         with self._fetch_lock:
@@ -677,24 +724,28 @@ class BasePlugin:
                 return
             self._fetch_in_progress = True
         self._lastFetchStart = time()
-        if want_scenes:
-            self._lastSceneTime = self._lastFetchStart
+        if want_normal:
+            self._lastNormalTime = self._lastFetchStart
+        if want_scenes or want_summer:
+            self._lastSlowTime = self._lastFetchStart
 
         self._worker = threading.Thread(
             target=self._fetchWorker,
-            args=(mode, want_zwave, want_summer, want_scenes, pending_scheme_state),
+            args=(mode, want_normal, want_zwave, want_summer, want_scenes, pending_scheme_state),
             name="ToonFetch",
             daemon=True
         )
         self._worker.start()
 
-    def _fetchWorker(self, mode, want_zwave, want_summer, want_scenes, pending_scheme_state):
+    def _fetchWorker(self, mode, want_normal, want_zwave, want_summer, want_scenes,
+                     pending_scheme_state):
         """Runs on a background thread. Only does HTTP requests and hands the
         raw results back through self._result_queue. It never calls Domoticz.*,
         touches Devices[...] or changes plugin state: fetch errors are
         collected in result["errors"] and handled by _processFetchResult()
         on the main thread."""
-        result = {"mode": mode, "want_scenes": want_scenes, "started": time(), "errors": []}
+        result = {"mode": mode, "want_normal": want_normal, "want_scenes": want_scenes,
+                  "started": time(), "errors": []}
         # Route every fetchJson() on this thread through the worker session,
         # and collect its errors instead of logging them here.
         self._thread_local.session = self.worker_session
@@ -714,9 +765,10 @@ class BasePlugin:
                 # their timeouts as well.
                 return
 
-            result["rrd"] = self._fetchRrdBoilerValues()
+            if want_normal:
+                result["rrd"] = self._fetchRrdBoilerValues()
 
-            if self.useBoilerValuesFile and time() >= self._boilerValuesSkipUntil:
+            if want_normal and self.useBoilerValuesFile and time() >= self._boilerValuesSkipUntil:
                 result["boiler_raw"] = self.fetchJson(BOILER_VALUES_PATH, critical=False, notFoundSentinel=True)
                 result["boiler_fetched"] = True
 
@@ -780,7 +832,7 @@ class BasePlugin:
             self.updateBoilerDevices(boiler_data)
 
         zwave_ok = True
-        if self.useZwave:
+        if self.useZwave and result.get("want_normal"):
             zw = result.get("zwave")
             zwave_ok = zw is not None
             if zw and (self.hasP1Addresses() or self.detectP1Addresses(zw)):

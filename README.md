@@ -178,6 +178,18 @@ Set up the connection details and Z-Wave/P1 behavior of the plugin via the Domot
 <img width="693" height="374" alt="image" src="https://github.com/user-attachments/assets/7ec88de3-7ca1-4554-a371-835a3ca6d8e5" />
 
 
+### 🕒 Polling speeds
+
+The plugin reads the Toon at three speeds, each with its own setting in the hardware menu:
+
+| Setting | Default | What is read |
+|---|---|---|
+| Fast refresh interval | 20 s | Thermostat: temperature, setpoint, program, burner, modulation, boiler setpoint (`getThermostatInfo`) |
+| Normal refresh interval | 1 m | Boiler flow/return temperature and pressure (`hcb_rrd`, `boilervalues.txt`) and P1/Z-Wave (`hdrv_zwave`) |
+| Slow refresh interval | 1 hr | Scenes (`hcb_config`) and summer mode (`tscSettings`) |
+
+The fast interval is never slower than the normal one. Existing installations keep their *Refresh interval* (now the normal interval) and *Scene refresh interval* (now the slow interval); only the fast interval is new. Summer mode used to be read every cycle and now follows the slow interval. Switching it in Domoticz still takes effect immediately.
+
 ## 📲 Installed Domoticz Devices
 
 A list of the devices created by the plugin in your Domoticz Devices tab.
