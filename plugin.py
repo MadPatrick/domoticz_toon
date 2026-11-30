@@ -1,8 +1,8 @@
 """
-<plugin key="RootedToonPlug" name="Toon Rooted" author="MadPatrick" version="2.11.0" externallink="https://github.com/MadPatrick/domoticz_toon">
+<plugin key="RootedToonPlug" name="Toon Rooted" author="MadPatrick" version="2.11.1" externallink="https://github.com/MadPatrick/domoticz_toon">
       <description>
           <h2>Toon Rooted</h2>
-          <p><strong>Version:</strong> 2.11.0</p>
+          <p><strong>Version:</strong> 2.11.1</p>
           <p>Connects Domoticz to a rooted Toon thermostat through its local API.</p>
           <h3>Features</h3>
           <ul>
@@ -82,7 +82,7 @@ import shutil
 import threading
 import queue
 from datetime import datetime
-from time import time
+from time import time, strftime
 
 # --- Constants ---
 programStates = ['10','20','30','40']  # index 3 = vacation mode = "Vakantie"
@@ -163,6 +163,7 @@ class BasePlugin:
         self.expectedDowntimeStart = "03:00"
         self.expectedDowntimeEnd   = "04:00"
         self.expectedDowntimeLogged = False
+        self._cycleHadProblem = False
         self.useSummerMode = False
         # config.txt UseBoilerValuesFile=no skips /boilerstatus/boilervalues.txt
         # (not available on every Toon); modulation/setpoint then come from getThermostatInfo.
@@ -253,7 +254,10 @@ class BasePlugin:
                             self.useSummerMode = (value.lower() == "yes")
                         elif key == "UseBoilerValuesFile":
                             self.useBoilerValuesFile = (value.lower() != "no")
-            Domoticz.Log(f"Expected downtime window: {self.expectedDowntimeStart} - {self.expectedDowntimeEnd}")
+            Domoticz.Log(
+                f"Expected downtime window: {self.expectedDowntimeStart} - {self.expectedDowntimeEnd} "
+                f"(server time, now {strftime('%H:%M %Z')})"
+            )
             Domoticz.Log(f"Summer mode: {'enabled' if self.useSummerMode else 'disabled'}")
             if not self.useBoilerValuesFile:
                 Domoticz.Log("boilervalues.txt disabled in config.txt, boiler data taken from getThermostatInfo and hcb_rrd.")
@@ -583,6 +587,26 @@ class BasePlugin:
             return start <= now <= end
         return now >= start or now <= end
 
+    def _noteExpectedDowntime(self):
+        """Log once that the Toon is in its daily restart window."""
+        if not self.expectedDowntimeLogged:
+            Domoticz.Log(
+                f"Toon not reachable during its expected restart "
+                f"({self.expectedDowntimeStart}-{self.expectedDowntimeEnd}), errors are not logged."
+            )
+            self.expectedDowntimeLogged = True
+
+    def logProblem(self, msg):
+        """Domoticz.Error for a problem with the Toon's data or connection,
+        except during the expected restart window: a Toon that is booting can
+        answer with incomplete data, so there it is only logged at debug level."""
+        self._cycleHadProblem = True
+        if self.isExpectedDowntime():
+            self._noteExpectedDowntime()
+            Domoticz.Debug(f"During expected restart: {msg}")
+        else:
+            Domoticz.Error(msg)
+
     def onHeartbeat(self):
         # Process any fetch cycle(s) the background worker finished since the
         # last tick - this is the main/callback thread, so it's safe here to
@@ -595,7 +619,7 @@ class BasePlugin:
             try:
                 self._processFetchResult(result)
             except Exception as e:
-                Domoticz.Error(f"Error processing Toon data: {e}")
+                self.logProblem(f"Error processing Toon data: {e}")
 
         # --- Cooldown check ---
         if self.lastErrorTime and self.errorCooldown > 0:
@@ -718,11 +742,12 @@ class BasePlugin:
     def _processFetchResult(self, result):
         """Processes one completed fetch cycle's raw data: all Devices[...]
         reads/writes and all logging happen here, on the main thread."""
+        self._cycleHadProblem = False
         for error in result.get("errors", []):
             self._handleFetchError(*error)
 
         if result.get("scheme_state_failed"):
-            Domoticz.Error("Toon command failed (scene change after setpoint): no response from Toon.")
+            self.logProblem("Toon command failed (scene change after setpoint): no response from Toon.")
 
         cooldown_test = result["mode"] == "cooldown_test"
         thermostat_data = result.get("thermostat")
@@ -742,7 +767,7 @@ class BasePlugin:
 
         if thermostat_data is None:
             if cooldown_test:
-                Domoticz.Error("No connection after cooldown. Check the device.")
+                self.logProblem("No connection after cooldown. Check the device.")
             return
         if cooldown_test:
             Domoticz.Log("Connection restored after cooldown.")
@@ -766,7 +791,10 @@ class BasePlugin:
 
         # After a cooldown an optional boiler/Z-Wave error must not reset the
         # expected-downtime state, so only a normal cycle checks it.
-        if not cooldown_test and boiler_ok and zwave_ok and self.expectedDowntimeLogged:
+        # A Toon that is still booting can answer with incomplete data, so a
+        # cycle with a processing problem doesn't count as restored either.
+        if (not cooldown_test and boiler_ok and zwave_ok and not self._cycleHadProblem
+                and self.expectedDowntimeLogged):
             Domoticz.Log("Connection restored after expected restart.")
             self.expectedDowntimeLogged = False
 
@@ -879,12 +907,8 @@ class BasePlugin:
     def _handleFetchError(self, path, errorText, critical, quiet, in_downtime):
         """Log a failed fetch and start the cooldown when needed (main thread)."""
         if in_downtime:
-            if not self.expectedDowntimeLogged:
-                Domoticz.Log(
-                    f"Toon not reachable during its expected restart "
-                    f"({self.expectedDowntimeStart}-{self.expectedDowntimeEnd}), errors are not logged."
-                )
-                self.expectedDowntimeLogged = True
+            self._noteExpectedDowntime()
+            Domoticz.Debug(f"Fetch failed during expected restart ({path}): {errorText}")
             return
         if critical:
             if self.errorCooldown == 0:
@@ -917,7 +941,7 @@ class BasePlugin:
                         new_scene_map[str(STATE_TO_SCENE[id_])] = temp
             except (KeyError, IndexError, TypeError, ValueError) as e:
                 # Keep the previous scene temperatures on an unexpected answer.
-                Domoticz.Error(f"Unexpected scene configuration from Toon, keeping previous scenes: {cleanError(e)}")
+                self.logProblem(f"Unexpected scene configuration from Toon, keeping previous scenes: {cleanError(e)}")
                 new_scene_map = None
             if new_scene_map is not None:
                 self.scene_map = new_scene_map
@@ -985,7 +1009,7 @@ class BasePlugin:
                 if 0 <= burner_idx < len(burnerInfos):
                     UpdateDevice(boilerState, 0, burnerInfos[burner_idx])
         except Exception as e:
-            Domoticz.Error(f"Error processing thermostat data: {e}")
+            self.logProblem(f"Error processing thermostat data: {e}")
 
     def updateProgramInfo(self, Response):
         if all(k in Response for k in ("nextProgram","nextSetpoint","nextTime","nextState")):
@@ -1060,7 +1084,7 @@ class BasePlugin:
                 safe_update(unit, round(float(data[key]), 1), always=True)
 
         except Exception as e:
-            Domoticz.Error(f"Error processing boiler data: {e}")
+            self.logProblem(f"Error processing boiler data: {e}")
 
     def updateZwaveDevices(self, Response):
         """Update gas and electricity from a getDevices.json answer.
@@ -1142,7 +1166,7 @@ class BasePlugin:
                 zwaveDeliveredFlow, zwaveReceivedFlow
             ))
         except Exception as e:
-            Domoticz.Error(f"Error processing Z-Wave data: {e}")
+            self.logProblem(f"Error processing Z-Wave data: {e}")
 
     def _dumpConfigToLog(self):
         Domoticz.Debug("Parameters:")

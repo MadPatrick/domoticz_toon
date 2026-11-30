@@ -27,6 +27,7 @@ class FakeToon:
 
     def __init__(self):
         self.up = True
+        self.booting = False   # answers like a Toon that is still starting up
         self.slow = 0.0
         self.requests = []
         # temperatureState -> setpoint * 100 (0=Comfort, 1=Thuis, 2=Slapen, 3=Weg)
@@ -62,6 +63,11 @@ class FakeToon:
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
 
     def answer(self, path):
+        if self.booting:
+            if "getThermostatInfo" in path:
+                return {"currentTemp": "2050", "programState": "-", "burnerInfo": "-"}
+            if "getDevices" in path:
+                return []
         if "getThermostatInfo" in path:
             return {
                 "currentTemp": "2050", "currentSetpoint": str(self.temps[self.active]),
@@ -141,6 +147,18 @@ class ToonPluginTest(unittest.TestCase):
         self.drain()
         # Poll on every heartbeat in the tests (the real interval is tested separately).
         self.p.fetch_interval = 0
+        self.outside_downtime()
+
+    def outside_downtime(self):
+        """A restart window that never contains the current time, so the
+        tests don't depend on when they run."""
+        self.p.isExpectedDowntime = lambda: False
+
+    def inside_downtime(self):
+        self.p.isExpectedDowntime = lambda: True
+
+    def errors(self):
+        return [m for level, m in Domoticz.LOG if level == "Error"]
 
     def cycle(self):
         """One heartbeat that starts a cycle, plus the heartbeat that processes it."""
@@ -222,15 +240,73 @@ class ToonPluginTest(unittest.TestCase):
     def test_program_info_and_downtime_logging(self):
         self.start()
         self.assertTrue(Devices[6].sValue.startswith("Next program Slapen (16.0 C)"), Devices[6].sValue)
-        self.p.expectedDowntimeStart, self.p.expectedDowntimeEnd = "00:00", "23:59"
+        self.inside_downtime()
         self.toon.up = False
         Domoticz.LOG.clear()
         self.cycle()
         self.cycle()
-        restarts = [m for l, m in Domoticz.LOG if "expected restart" in m]
+        restarts = [m for l, m in Domoticz.LOG if l == "Log" and "expected restart" in m]
         self.assertEqual(len(restarts), 1)
         self.assertFalse(any(l == "Error" for l, _ in Domoticz.LOG))
         self.assertEqual(self.p.errorCooldown, 0)
+
+    def test_no_errors_while_toon_restarts(self):
+        """Daily restart: offline, then booting with incomplete data, then back."""
+        self.start()
+        self.inside_downtime()
+        Domoticz.LOG.clear()
+        self.toon.up = False
+        self.cycle()
+        self.toon.up, self.toon.booting = True, True
+        self.cycle()
+        self.p.scene_map = {}
+        self.p._processScenesResult({"states": [{"state": [{"id": "x"}]}]})
+        self.assertEqual(self.errors(), [])
+        self.assertEqual(self.p.errorCooldown, 0)
+        self.assertEqual(len([m for l, m in Domoticz.LOG if l == "Log" and "not reachable during its expected restart" in m]), 1)
+        self.toon.booting = False
+        self.cycle()
+        self.assertTrue(any("restored after expected restart" in m for _, m in Domoticz.LOG))
+        self.assertEqual(self.errors(), [])
+
+    def test_bad_data_outside_restart_window_is_an_error(self):
+        self.start()
+        self.toon.booting = True
+        Domoticz.LOG.clear()
+        self.cycle()
+        self.assertTrue(any("thermostat data" in m for m in self.errors()), Domoticz.LOG)
+
+    def test_cooldown_running_into_restart_window_logs_no_error(self):
+        self.start()
+        self.p.errorCooldown = 300
+        self.p.lastErrorTime = time.time() - 400
+        self.toon.up = False
+        self.inside_downtime()
+        Domoticz.LOG.clear()
+        self.cycle()
+        self.assertEqual(self.errors(), [])
+
+    def test_restart_window_uses_server_time(self):
+        p = self.p
+        p.expectedDowntimeStart, p.expectedDowntimeEnd = "03:00", "04:00"
+        real = self.plugin.datetime
+
+        class Clock(real):
+            moment = None
+
+            @classmethod
+            def now(cls, tz=None):
+                return cls.moment
+
+        self.plugin.datetime = Clock
+        try:
+            for hhmm, expected in (("02:59", False), ("03:00", True), ("03:30", True),
+                                   ("04:00", True), ("04:01", False)):
+                h, m = map(int, hhmm.split(":"))
+                Clock.moment = real(2026, 11, 30, h, m)
+                self.assertEqual(p.isExpectedDowntime(), expected, hhmm)
+        finally:
+            self.plugin.datetime = real
 
     def test_setpoint_matching_a_scene_is_sent_by_the_worker(self):
         self.start()
