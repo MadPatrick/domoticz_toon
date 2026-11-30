@@ -224,6 +224,81 @@ class ToonPluginTest(unittest.TestCase):
         self.wait_for_worker()
         self.assertTrue(any("getThermostatInfo" in r for r in self.toon.requests))
 
+    # --- three polling speeds ---
+    def settle_timers(self):
+        """Fast/normal/slow all just ran; nothing is due yet."""
+        now = time.time()
+        self.p.fetch_interval = 60
+        self.p._lastFetchStart = self.p._lastNormalTime = self.p._lastSlowTime = now
+        self.toon.requests.clear()
+
+    def run_one_cycle(self):
+        self.plugin.onHeartbeat()
+        self.wait_for_worker()
+        self.plugin.onHeartbeat()
+
+    def test_fast_cycle_only_reads_the_thermostat(self):
+        self.start()
+        self.settle_timers()
+        self.p._lastFetchStart -= 21           # only the fast interval (20 s) has passed
+        self.run_one_cycle()
+        self.assertEqual(self.toon.requests, ["/happ_thermstat?action=getThermostatInfo"])
+        self.assertNoWorkerDomoticzCalls()
+
+    def test_nothing_is_fetched_before_the_fast_interval(self):
+        self.start()
+        self.settle_timers()
+        self.p._lastFetchStart -= 10
+        self.run_one_cycle()
+        self.assertEqual(self.toon.requests, [])
+
+    def test_normal_cycle_adds_boiler_loggers_and_zwave(self):
+        self.start()
+        self.settle_timers()
+        self.p._lastNormalTime -= 61
+        self.p._lastFetchStart -= 61
+        self.run_one_cycle()
+        paths = self.toon.requests
+        self.assertTrue(any("getThermostatInfo" in r for r in paths))
+        self.assertTrue(any("hcb_rrd" in r for r in paths))
+        self.assertTrue(any("hdrv_zwave" in r for r in paths))
+        self.assertFalse(any("hcb_config" in r or "tscSettings" in r for r in paths))
+
+    def test_slow_cycle_adds_scenes_and_summer_mode(self):
+        self.start()
+        self.p.useSummerMode = True
+        self.settle_timers()
+        self.p._lastSlowTime -= 3601
+        self.p._lastFetchStart -= 21
+        self.run_one_cycle()
+        paths = self.toon.requests
+        self.assertTrue(any("hcb_config" in r for r in paths))
+        self.assertTrue(any("tscSettings" in r for r in paths))
+        self.assertFalse(any("hdrv_zwave" in r or "hcb_rrd" in r for r in paths))
+
+    def test_fast_cycle_keeps_boiler_and_gas_devices(self):
+        self.start()
+        self.assertEqual(Devices[5].sValue, "1.6")
+        self.assertEqual(Devices[7].sValue, "1234")
+        self.settle_timers()
+        self.p._lastFetchStart -= 21
+        self.run_one_cycle()
+        self.assertEqual(Devices[5].sValue, "1.6")     # pressure not blanked
+        self.assertEqual(Devices[7].sValue, "1234")    # gas not written as 0
+        self.assertEqual(self.errors(), [])
+
+    def test_interval_settings_have_defaults_and_fast_is_capped(self):
+        self.plugin.onStart()
+        self.wait_for_worker()
+        self.assertEqual((self.p.fast_interval, self.p.fetch_interval, self.p.scene_interval),
+                         (20, 60, 3600))                # FastRefreshInterval not set: default 20 s
+        builtins.Parameters["FastRefreshInterval"] = "bad"
+        builtins.Parameters["RefreshInterval"] = "10"
+        self.p.fast_interval = self.p._intParam("FastRefreshInterval", 20)
+        self.p.fetch_interval = self.p._intParam("RefreshInterval", 60)
+        self.assertEqual(self.p.fast_interval, 20)
+        self.assertEqual(self.p._fastInterval(), 10)    # never slower than the normal interval
+
     def test_new_devices_get_a_valid_start_value_and_icon_is_not_forced(self):
         self.start()
         self.assertEqual(Devices[8].updates[0], "0;0")   # kWh start value, before the first reading
@@ -326,7 +401,7 @@ class ToonPluginTest(unittest.TestCase):
         self.toon.up = False
         self.toon.requests.clear()
         Domoticz.LOG.clear()
-        self.p._lastSceneTime = 0   # a scene refresh is due
+        self.p._lastSlowTime = 0   # a scene refresh is due
         self.plugin.onHeartbeat()
         self.wait_for_worker()
         self.assertEqual(len(self.toon.requests), 1)  # only getThermostatInfo
