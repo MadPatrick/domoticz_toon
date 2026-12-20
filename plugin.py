@@ -1,5 +1,5 @@
 """
-<plugin key="RootedToonPlug" name="Toon Rooted" author="MadPatrick" version="2.12.0" externallink="https://github.com/MadPatrick/domoticz_toon">
+<plugin key="RootedToonPlug" name="Toon Rooted" author="MadPatrick" version="2.12.1" externallink="https://github.com/MadPatrick/domoticz_toon">
       <description>
           <h2>Toon Rooted</h2>
           <p><strong>Version:</strong> 2.12.0</p>
@@ -1104,7 +1104,12 @@ class BasePlugin:
         if rrd_data:
             merged.update(rrd_data)
         if boiler_data:
-            merged.update({k: v for k, v in boiler_data.items() if v is not None})
+            if boiler_data.get('dataStale'):
+                # BoilerStatus marks its file stale when it has no fresh
+                # OpenTherm readings (e.g. right after the Toon restarted).
+                Domoticz.Debug(f"{BOILER_VALUES_PATH} is stale, its values are not used.")
+            else:
+                merged.update({k: v for k, v in boiler_data.items() if v is not None})
         return merged
 
     def updateBoilerDevices(self, data):
@@ -1115,8 +1120,14 @@ class BasePlugin:
                     if always or dev.sValue != str(value):
                         UpdateDevice(unit, 0, str(value), always=always)
 
-            if 'boilerPressure' in data and data['boilerPressure'] is not None:
-                safe_update(boilerPressure, float(data['boilerPressure']), always=True)
+            pressure = validBoilerPressure(data.get('boilerPressure'))
+            if pressure is not None:
+                safe_update(boilerPressure, pressure, always=True)
+            elif data.get('boilerPressure') is not None:
+                # A Toon without (yet) an OpenTherm reading, e.g. just after its
+                # restart, reports 0. Writing that would set off a false
+                # "pressure too low" notification, so keep the last value.
+                Domoticz.Debug(f"Invalid boiler pressure {data['boilerPressure']!r}, keeping the previous value.")
 
             if 'boilerSetpoint' in data and data['boilerSetpoint'] is not None:
                 safe_update(boilerSetPoint, float(data['boilerSetpoint']))
@@ -1255,6 +1266,20 @@ def latestRrdValue(data):
         if not math.isnan(value):
             return value
     return None
+
+def validBoilerPressure(value):
+    """Boiler pressure in bar as a float, or None when it is missing or not a
+    real reading. The Toon reports 0 (or nothing) when it has no OpenTherm
+    pressure reading, for example while it starts up after a restart. A real
+    boiler never reads exactly 0 bar: it drops gradually, so a low-pressure
+    notification still fires well before that."""
+    try:
+        pressure = float(value)
+    except (TypeError, ValueError):
+        return None
+    if math.isnan(pressure) or math.isinf(pressure) or pressure <= 0:
+        return None
+    return pressure
 
 def isValidHHMM(value):
     """True for a 24-hour time in HH:MM format, e.g. '03:00'."""

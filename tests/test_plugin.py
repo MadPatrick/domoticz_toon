@@ -458,6 +458,28 @@ class ToonPluginTest(unittest.TestCase):
         self.assertEqual(Devices[7].sValue, "1234")
 
 
+    def test_zero_boiler_pressure_after_restart_is_not_written(self):
+        """After the daily restart the Toon briefly reports 0 bar; that must not
+        reach the device (it set off a 'pressure too low' notification)."""
+        self.start()
+        self.assertEqual(Devices[5].sValue, "1.6")
+        before = list(Devices[5].updates)
+        self.p.updateBoilerDevices({"boilerPressure": 0})
+        self.p.updateBoilerDevices({"boilerPressure": "0.0"})
+        self.p.updateBoilerDevices({"boilerPressure": "nan"})
+        self.assertEqual(Devices[5].updates, before)
+        self.assertEqual(Devices[5].sValue, "1.6")
+        self.p.updateBoilerDevices({"boilerPressure": 1.4})
+        self.assertEqual(Devices[5].sValue, "1.4")
+
+    def test_stale_boilervalues_file_is_ignored(self):
+        merged = self.p._mergeBoilerData(
+            {"boilerPressure": 0, "boilerModulationLevel": 0, "dataStale": True},
+            {"currentModulationLevel": "30"}, {"boilerPressure": 1.6})
+        self.assertEqual(merged["boilerPressure"], 1.6)
+        self.assertEqual(merged["boilerModulationLevel"], 30)
+
+
 class HelperTest(unittest.TestCase):
 
     def setUp(self):
@@ -465,6 +487,13 @@ class HelperTest(unittest.TestCase):
         spec = importlib.util.spec_from_file_location("toon_plugin_helpers", os.path.join(REPO_DIR, "plugin.py"))
         self.plugin = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(self.plugin)
+
+    def test_valid_boiler_pressure(self):
+        v = self.plugin.validBoilerPressure
+        self.assertEqual(v("1.6"), 1.6)
+        self.assertEqual(v(0.4), 0.4)
+        for bad in (0, "0", "0.0", -1, None, "", "nan", "inf"):
+            self.assertIsNone(v(bad), bad)
 
     def test_valid_hhmm(self):
         self.assertTrue(self.plugin.isValidHHMM("03:00"))
