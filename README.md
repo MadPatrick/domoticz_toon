@@ -119,15 +119,15 @@ When Summer Mode is active, all Toon scene setpoints are usually set to a low va
 
 In Summer Mode the Scene selector in Domoticz is **fully manual**: the plugin will not override it automatically. You can freely switch between Weg, Slapen, Thuis, Comfort, or Manual at any time. Selecting Weg, Slapen, Thuis, or Comfort still sends the scene state to Toon; the plugin just does not force a cached scene setpoint first. This keeps Slapen usable at night for the screen sleep behavior while avoiding setpoint oscillation.
 
-Enable Summer Mode by adding the following line to `config.txt`:
+The Toon is leading: switch summer mode on or off on the Toon itself. To let the plugin follow it, add this line to `config.txt`:
 
 ```ini
 SummerMode=yes
 ```
 
-You can also use the **Zomermodus** switch in Domoticz: it writes `SummerMode=yes/no` to `config.txt` for you.
+The **Zomermodus** switch in Domoticz then shows the Toon's summer mode (read with the normal refresh interval). It is a display only: switching it in Domoticz does not change the Toon or `config.txt`, and the plugin puts it back to the Toon's value.
 
-Set it back to `no` (or remove the line) to disable it:
+Set it back to `no` (or remove the line) to stop following the Toon; the switch then stays off:
 
 ```ini
 SummerMode=no
@@ -185,10 +185,10 @@ The plugin reads the Toon at three speeds, each with its own setting in the hard
 | Setting | Default | What is read |
 |---|---|---|
 | Fast refresh interval | 20 s | Thermostat: temperature, setpoint, program, burner, modulation, boiler setpoint (`getThermostatInfo`) |
-| Normal refresh interval | 1 m | Boiler flow/return temperature and pressure (`hcb_rrd`, `boilervalues.txt`) and P1/Z-Wave (`hdrv_zwave`) |
-| Slow refresh interval | 1 hr | Scenes (`hcb_config`) and summer mode (`tscSettings`) |
+| Normal refresh interval | 1 m | Boiler flow/return temperature and pressure (`hcb_rrd`, `boilervalues.txt`), P1/Z-Wave (`hdrv_zwave`) and summer mode (`tscSettings`) |
+| Slow refresh interval | 1 hr | Scenes (`hcb_config`) |
 
-The fast interval is never slower than the normal one. Existing installations keep their *Refresh interval* (now the normal interval) and *Scene refresh interval* (now the slow interval); only the fast interval is new. Summer mode used to be read every cycle and now follows the slow interval. Switching it in Domoticz still takes effect immediately.
+The fast interval is never slower than the normal one. Existing installations keep their *Refresh interval* (now the normal interval) and *Scene refresh interval* (now the slow interval); only the fast interval is new. Summer mode is read with the normal interval.
 
 ## 📲 Installed Domoticz Devices
 

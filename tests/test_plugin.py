@@ -33,6 +33,8 @@ class FakeToon:
         # temperatureState -> setpoint * 100 (0=Comfort, 1=Thuis, 2=Slapen, 3=Weg)
         self.temps = {0: 2000, 1: 1940, 2: 1600, 3: 1200}
         self.active = 1
+        self.summer = False
+        self.no_active_state = False
         toon = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -68,6 +70,10 @@ class FakeToon:
                 return {"currentTemp": "2050", "programState": "-", "burnerInfo": "-"}
             if "getDevices" in path:
                 return []
+        if "tscSettings" in path:
+            return {"summerMode": 1 if self.summer else 0}
+        if "getThermostatInfo" in path and self.no_active_state:
+            return {"currentTemp": "2050", "currentSetpoint": str(self.temps[self.active])}
         if "getThermostatInfo" in path:
             return {
                 "currentTemp": "2050", "currentSetpoint": str(self.temps[self.active]),
@@ -264,7 +270,7 @@ class ToonPluginTest(unittest.TestCase):
         self.assertTrue(any("hdrv_zwave" in r for r in paths))
         self.assertFalse(any("hcb_config" in r or "tscSettings" in r for r in paths))
 
-    def test_slow_cycle_adds_scenes_and_summer_mode(self):
+    def test_slow_cycle_adds_scenes(self):
         self.start()
         self.p.useSummerMode = True
         self.settle_timers()
@@ -273,8 +279,16 @@ class ToonPluginTest(unittest.TestCase):
         self.run_one_cycle()
         paths = self.toon.requests
         self.assertTrue(any("hcb_config" in r for r in paths))
-        self.assertTrue(any("tscSettings" in r for r in paths))
-        self.assertFalse(any("hdrv_zwave" in r or "hcb_rrd" in r for r in paths))
+        self.assertFalse(any("hdrv_zwave" in r or "hcb_rrd" in r or "tscSettings" in r for r in paths))
+
+    def test_summer_mode_is_read_with_the_normal_data(self):
+        self.start()
+        self.p.useSummerMode = True
+        self.settle_timers()
+        self.p._lastNormalTime -= 61
+        self.p._lastFetchStart -= 61
+        self.run_one_cycle()
+        self.assertTrue(any("tscSettings" in r for r in self.toon.requests))
 
     def test_fast_cycle_keeps_boiler_and_gas_devices(self):
         self.start()
@@ -301,7 +315,9 @@ class ToonPluginTest(unittest.TestCase):
 
     def test_new_devices_get_a_valid_start_value_and_icon_is_not_forced(self):
         self.start()
-        self.assertEqual(Devices[8].updates[0], "0;0")   # kWh start value, before the first reading
+        # Counters get no start value: the first value is the real reading.
+        self.assertEqual(Devices[8].updates[0], "300;3000")
+        self.assertNotIn("0", Devices[7].updates)
         Devices[1].Image = 55                            # user picked another icon
         self.plugin.onStop()
         spec = importlib.util.spec_from_file_location("toon_plugin2", os.path.join(REPO_DIR, "plugin.py"))
@@ -433,12 +449,78 @@ class ToonPluginTest(unittest.TestCase):
         self.assertTrue(any(level == "Error" and "scene change after setpoint" in msg
                             for level, msg in Domoticz.LOG))
 
-    def test_summer_mode_off_does_not_fetch_on_main_thread(self):
+    def test_summer_switch_follows_the_toon(self):
+        with open(os.path.join(self.home, "config.example.txt"), "a", encoding="utf-8") as fh:
+            fh.write("\nSummerMode=yes\n")
+        self.toon.summer = True
         self.start()
+        self.assertTrue(self.p.useSummerMode)
+        self.assertEqual(Devices[14].nValue, 1)
+        # A command from Domoticz changes nothing: no request, no config change,
+        # and the switch is put back to the Toon's value.
+        with open(os.path.join(self.home, "config.txt"), encoding="utf-8") as fh:
+            config_before = fh.read()
         self.toon.requests.clear()
         self.plugin.onCommand(14, "Off", 0, 0)
         self.assertEqual(self.toon.requests, [])
-        self.assertTrue(self.p._scenes_refresh_pending)
+        self.assertEqual(Devices[14].nValue, 1)
+        with open(os.path.join(self.home, "config.txt"), encoding="utf-8") as fh:
+            self.assertEqual(fh.read(), config_before)
+        self.assertTrue(self.p.useSummerMode)
+        # Summer mode switched off on the Toon: the switch follows.
+        self.toon.summer = False
+        self.toon.requests.clear()
+        self.cycle()
+        self.assertEqual(Devices[14].nValue, 0)
+        self.wait_for_worker()   # the cycle started after it refreshes the scenes
+        self.assertTrue(any("hcb_config" in r for r in self.toon.requests))
+
+    def test_summer_switch_stays_off_when_not_followed(self):
+        self.toon.summer = True
+        self.start()
+        self.assertFalse(self.p.useSummerMode)
+        self.assertEqual(Devices[14].nValue, 0)
+        self.assertFalse(any("tscSettings" in r for r in self.toon.requests))
+
+    def test_result_after_a_command_keeps_boiler_and_p1_data(self):
+        self.start()
+        self.p.updateZwaveDevices({})        # nothing: devices keep their value
+        Devices[5].Update(nValue=0, sValue="1.2")
+        self.p._lastCommandTime = time.time() + 60   # every result now predates a command
+        self.toon.active = 3                          # Weg on the Toon, Domoticz shows Thuis
+        self.cycle()
+        self.assertEqual(Devices[5].sValue, "1.6")    # boiler pressure still updated
+        self.assertEqual(Devices[4].sValue, "30")     # scene not changed back
+        self.assertEqual(self.errors(), [])
+
+    def test_poll_without_active_state_never_sends_a_scene(self):
+        self.start()
+        self.p.scene_map = {"20": 16.0}
+        self.toon.no_active_state = True
+        self.toon.active = 2                          # setpoint 16.0 = Slapen
+        self.cycle()
+        self.assertEqual(Devices[4].sValue, "20")
+        self.assertIsNone(self.p._pending_scheme_state)
+
+    def test_p1_addresses_detected_again_after_incomplete_data(self):
+        self.start()
+        self.assertEqual(self.p.ia_ednt, "2.4")
+        for _ in range(self.plugin.P1_REDETECT_AFTER):
+            self.p.updateZwaveDevices({"dev_3.1": {"internalAddress": "3.1"}})
+        self.assertFalse(self.p.hasP1Addresses())
+        self.p.detectP1Addresses({"dev_3.1": {"internalAddress": "3.1"}, "dev_3.4": {"internalAddress": "3.4"}})
+        self.assertEqual(self.p.ia_ednt, "3.4")
+
+    def test_manual_p1_addresses_are_never_replaced(self):
+        builtins.Parameters["P1Addresses"] = "2.1;2.4;2.6;2.5;2.7"
+        self.start()
+        for _ in range(self.plugin.P1_REDETECT_AFTER + 1):
+            self.p.updateZwaveDevices({})
+        self.assertEqual(self.p.ia_ednt, "2.4")
+
+    def test_request_timeouts_fit_in_on_stop(self):
+        self.assertLess(sum(self.plugin.WORKER_TIMEOUT), 9)
+        self.assertLessEqual(sum(self.plugin.COMMAND_TIMEOUT), 7)
 
     def test_on_stop_waits_for_a_slow_worker(self):
         self.start()
